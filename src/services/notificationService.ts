@@ -5,13 +5,62 @@ import { LocalNotifications } from '@capacitor/local-notifications';
  * Serviço de Notificações para Web, PWA e Android (Capacitor)
  */
 
+export async function ensureNotificationChannels() {
+  if (!Capacitor.isNativePlatform()) return;
+  try {
+    await LocalNotifications.createChannel({
+      id: 'padrao',
+      name: 'Notificações Padrão',
+      description: 'Canal padrão de notificações de lançamentos e sistema',
+      importance: 5,
+      visibility: 1,
+      vibration: true
+    });
+    await LocalNotifications.createChannel({
+      id: 'manutencao',
+      name: 'Manutenção e Preventivas',
+      description: 'Alertas urgentes de revisão, quilometragem e correções preventivas do veículo',
+      importance: 5,
+      visibility: 1,
+      vibration: true
+    });
+  } catch (err) {
+    console.warn('Erro ao criar canais de notificação:', err);
+  }
+}
+
+export async function getNotificationPermissionStatus(): Promise<'granted' | 'denied' | 'prompt'> {
+  try {
+    if (Capacitor.isNativePlatform()) {
+      const status = await LocalNotifications.checkPermissions();
+      if (status.display === 'granted') return 'granted';
+      if (status.display === 'denied') return 'denied';
+      return 'prompt';
+    }
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      if (Notification.permission === 'granted') return 'granted';
+      if (Notification.permission === 'denied') return 'denied';
+      return 'prompt';
+    }
+  } catch (err) {
+    console.warn('Erro ao verificar status de notificação:', err);
+  }
+  return 'prompt';
+}
+
 export async function requestNotificationPermission(): Promise<boolean> {
   try {
     // 1. Android Nativo via Capacitor
     if (Capacitor.isNativePlatform()) {
       try {
+        const current = await LocalNotifications.checkPermissions();
+        if (current.display === 'granted') {
+          await ensureNotificationChannels();
+          return true;
+        }
         const status = await LocalNotifications.requestPermissions();
         if (status.display === 'granted') {
+          await ensureNotificationChannels();
           return true;
         }
       } catch (capErr) {
@@ -42,6 +91,7 @@ export async function sendAppNotification(
     icon?: string; 
     tag?: string; 
     id?: number;
+    channelId?: string;
     largeBody?: string;
     summaryText?: string;
     inboxList?: string[];
@@ -51,6 +101,13 @@ export async function sendAppNotification(
     // 1. Android Nativo via Capacitor LocalNotifications
     if (Capacitor.isNativePlatform()) {
       try {
+        const perm = await LocalNotifications.checkPermissions();
+        if (perm.display !== 'granted') {
+          const req = await LocalNotifications.requestPermissions();
+          if (req.display !== 'granted') return;
+        }
+        await ensureNotificationChannels();
+
         const bodyText = options?.body || '';
         const largeText = options?.largeBody || options?.body || '';
         await LocalNotifications.schedule({
@@ -64,9 +121,9 @@ export async function sendAppNotification(
               id: options?.id || Math.floor(Math.random() * 1000000) + 1,
               smallIcon: 'ic_stat_icon',
               largeIcon: 'ic_launcher',
-              iconColor: '#10b981',
+              iconColor: options?.channelId === 'manutencao' ? '#f59e0b' : '#10b981',
               sound: 'default',
-              channelId: 'padrao'
+              channelId: options?.channelId || 'padrao'
             }
           ]
         });

@@ -22,6 +22,15 @@ export const DEFAULT_CAR_PROFILE: CarProfile = {
   nextMaintenanceKm: '',
   maintenanceIntervalKm: 10000,
   fipeValue: 0,
+  financingBalance: 0,
+  tireClass: 'intermediario',
+  tireModel: '',
+  tireInstallKm: 0,
+  tireLifespanKm: 45000,
+  tireChangeAlertKm: 3000,
+  tireLastRotationKm: 0,
+  tireRotationIntervalKm: 10000,
+  tireRotationAlertKm: 1000,
   notes: ''
 };
 

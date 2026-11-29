@@ -86,5 +86,14 @@ export interface CarProfile {
   maintenanceIntervalKm?: number;
   maintenanceAlertThresholdKm?: number;
   fipeValue?: number;
+  financingBalance?: number;
+  tireClass?: 'economico' | 'intermediario' | 'premium';
+  tireModel?: string;
+  tireInstallKm?: number;
+  tireLifespanKm?: number;
+  tireChangeAlertKm?: number;
+  tireLastRotationKm?: number;
+  tireRotationIntervalKm?: number;
+  tireRotationAlertKm?: number;
   notes?: string;
 }

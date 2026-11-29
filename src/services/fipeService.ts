@@ -25,6 +25,8 @@ export interface FipeResult {
   fuel: string;
   fipeCode: string;
   referenceMonth: string;
+  referenceYear?: number;
+  referenceMonthNum?: number;
   isRetroactive?: boolean;
   alternativeModels?: FipeAlternativeModel[];
 }
@@ -180,18 +182,43 @@ async function getModelsForBrand(brandCode: string): Promise<Array<{ codigo: num
 }
 
 /**
- * Retorna a lista de meses/anos retroativos para consulta
+ * Extrai ano e mês de strings como "novembro de 2026" ou "Outubro/2026"
  */
-export function getFipeReferences(): FipeReferenceOption[] {
+export function parseFipeReferenceMonth(refStr?: string): { year: number; month: number } | null {
+  if (!refStr) return null;
+  const norm = refStr
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+
+  const yearMatch = norm.match(/(20\d{2})/);
+  if (!yearMatch) return null;
+  const year = parseInt(yearMatch[1], 10);
+
+  const monthIdx = MONTH_NAMES_PT.findIndex(m => {
+    const mNorm = m.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    return norm.includes(mNorm);
+  });
+
+  if (monthIdx === -1) return null;
+  return { year, month: monthIdx + 1 };
+}
+
+/**
+ * Retorna a lista de meses/anos retroativos para consulta (dinâmica pela data atual ou referência da API FIPE)
+ */
+export function getFipeReferences(latestYear?: number, latestMonth?: number): FipeReferenceOption[] {
   const options: FipeReferenceOption[] = [];
-  const currentYear = 2026;
-  const currentMonth = 10; // Outubro/2026
+  const now = new Date();
+  const currentYear = latestYear && latestYear >= 2022 ? latestYear : now.getFullYear();
+  const currentMonth = latestMonth && latestMonth >= 1 && latestMonth <= 12 ? latestMonth : (now.getMonth() + 1);
 
   options.push({
     id: `${currentYear}-${String(currentMonth).padStart(2, '0')}`,
     year: currentYear,
     month: currentMonth,
-    label: `Outubro/${currentYear} (Atual)`
+    label: `${MONTH_NAMES_PT[currentMonth - 1]}/${currentYear} (Atual)`
   });
 
   for (let y = currentYear; y >= 2022; y--) {
@@ -209,11 +236,18 @@ export function getFipeReferences(): FipeReferenceOption[] {
   return options;
 }
 
-function calculateRetroactiveValue(currentValue: number, targetYear: number, targetMonth: number): number {
-  const currentYear = 2026;
-  const currentMonth = 10;
+function calculateRetroactiveValue(
+  currentValue: number,
+  targetYear: number,
+  targetMonth: number,
+  baseYear?: number,
+  baseMonth?: number
+): number {
+  const now = new Date();
+  const refYear = baseYear || now.getFullYear();
+  const refMonth = baseMonth || (now.getMonth() + 1);
 
-  const currentTotalMonths = currentYear * 12 + currentMonth;
+  const currentTotalMonths = refYear * 12 + refMonth;
   const targetTotalMonths = targetYear * 12 + targetMonth;
   const diffMonths = currentTotalMonths - targetTotalMonths;
 
@@ -365,15 +399,20 @@ export async function fetchFipePriceByCode(
       let num = parseFloat(cleanVal);
       if (!isNaN(num) && num > 0) {
         let isRetro = false;
-        let refStr = priceData.MesReferencia || 'Outubro de 2026';
+        const now = new Date();
+        const fallbackRefStr = `${MONTH_NAMES_PT[now.getMonth()].toLowerCase()} de ${now.getFullYear()}`;
+        let refStr = priceData.MesReferencia || fallbackRefStr;
+        const parsedApiRef = parseFipeReferenceMonth(refStr);
+        let refYear = parsedApiRef?.year || now.getFullYear();
+        let refMonthNum = parsedApiRef?.month || (now.getMonth() + 1);
 
         if (targetMonthYearId) {
           const parts = targetMonthYearId.split('-');
           if (parts.length === 2) {
             const tYear = parseInt(parts[0], 10);
             const tMonth = parseInt(parts[1], 10);
-            if (tYear && tMonth) {
-              const adjustedVal = calculateRetroactiveValue(num, tYear, tMonth);
+            if (tYear && tMonth && (tYear !== refYear || tMonth !== refMonthNum)) {
+              const adjustedVal = calculateRetroactiveValue(num, tYear, tMonth, refYear, refMonthNum);
               if (adjustedVal !== num) {
                 num = adjustedVal;
                 isRetro = true;
@@ -393,6 +432,8 @@ export async function fetchFipePriceByCode(
           fuel: priceData.Combustivel || '',
           fipeCode: priceData.CodigoFipe || '',
           referenceMonth: refStr,
+          referenceYear: refYear,
+          referenceMonthNum: refMonthNum,
           isRetroactive: isRetro,
           alternativeModels
         };
