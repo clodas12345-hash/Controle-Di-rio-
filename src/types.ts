@@ -87,7 +87,7 @@ export interface CarProfile {
   maintenanceAlertThresholdKm?: number;
   fipeValue?: number;
   financingBalance?: number;
-  tireClass?: 'economico' | 'intermediario' | 'premium';
+  tireClass?: TireClassType;
   tireModel?: string;
   tireInstallKm?: number;
   tireLifespanKm?: number;
@@ -95,5 +95,26 @@ export interface CarProfile {
   tireLastRotationKm?: number;
   tireRotationIntervalKm?: number;
   tireRotationAlertKm?: number;
+  tires?: TireSlotsMap;
+  tireRotationHistory?: Array<{ date: string; km: number; pattern: string }>;
   notes?: string;
+}
+
+export type TireClassType = 'economico' | 'intermediario' | 'premium';
+export type TirePositionKey = 'fl' | 'fr' | 'rl' | 'rr' | 'spare';
+
+export interface TireSlot {
+  brand?: string;
+  tireClass: TireClassType;
+  installKm: number;
+  extraUsedKm?: number;
+  lifespanKm: number;
+}
+
+export interface TireSlotsMap {
+  fl: TireSlot;
+  fr: TireSlot;
+  rl: TireSlot;
+  rr: TireSlot;
+  spare: TireSlot;
 }

@@ -8,6 +8,8 @@ import { GkdMobilityLogo } from './components/GkdMobilityLogo';
 import { DeepSweepModal, DeepSweepReport } from './components/DeepSweepModal';
 import { MultimodalAiModal } from './components/MultimodalAiModal';
 import { ConflictResolverModal, ConflictData } from './components/ConflictResolverModal';
+import { TireManagementSection, TIRE_CLASS_INFO, TIRE_POSITION_META, resolveTireSlots, computeTireStats } from './components/TireManagementSection';
+import { TireClassType, TirePositionKey, TireSlotsMap } from './types';
 import { requestNotificationPermission, sendAppNotification, ensureNotificationChannels, getNotificationPermissionStatus } from './services/notificationService';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
@@ -184,7 +186,7 @@ interface CarProfile {
   maintenanceAlertThresholdKm?: number;
   fipeValue?: number;
   financingBalance?: number;
-  tireClass?: 'economico' | 'intermediario' | 'premium';
+  tireClass?: TireClassType;
   tireModel?: string;
   tireInstallKm?: number;
   tireLifespanKm?: number;
@@ -192,46 +194,10 @@ interface CarProfile {
   tireLastRotationKm?: number;
   tireRotationIntervalKm?: number;
   tireRotationAlertKm?: number;
+  tires?: TireSlotsMap;
+  tireRotationHistory?: Array<{ date: string; km: number; pattern: string }>;
   notes: string;
 }
-
-const TIRE_CLASS_INFO: Record<'economico' | 'intermediario' | 'premium', {
-  label: string;
-  shortLabel: string;
-  rangeLabel: string;
-  minKm: number;
-  maxKm: number;
-  defaultLifespanKm: number;
-  desc: string;
-}> = {
-  economico: {
-    label: 'Básico (Econômico)',
-    shortLabel: 'Básico / Econômico',
-    rangeLabel: '25.000 a 40.000 km',
-    minKm: 25000,
-    maxKm: 40000,
-    defaultLifespanKm: 35000,
-    desc: 'Maior economia na compra • Roda entre 25.000 e 40.000 km'
-  },
-  intermediario: {
-    label: 'Médio (Intermediário)',
-    shortLabel: 'Médio / Intermediário',
-    rangeLabel: '35.000 a 50.000 km',
-    minKm: 35000,
-    maxKm: 50000,
-    defaultLifespanKm: 45000,
-    desc: 'Equilíbrio custo-benefício • Roda entre 35.000 e 50.000 km'
-  },
-  premium: {
-    label: 'Premium',
-    shortLabel: 'Premium',
-    rangeLabel: '50.000 a 70.000 km',
-    minKm: 50000,
-    maxKm: 70000,
-    defaultLifespanKm: 60000,
-    desc: 'Máxima durabilidade e aderência • Roda de 50.000 a 70.000 km'
-  }
-};
 
 const INITIAL_CAR_PROFILE: CarProfile = {
   vehicleType: 'eletrico',
@@ -972,7 +938,16 @@ export default function App() {
   const [isAllYear, setIsAllYear] = useState<boolean>(false);
   const [sweepNotification, setSweepNotification] = useState<string | null>(null);
   const [maintenanceAlert, setMaintenanceAlert] = useState<{ show: boolean, type: '2k' | '1k', remaining: number, currentKm: number, targetKm: number } | null>(null);
-  const [tireAlert, setTireAlert] = useState<{ show: boolean, kind: 'replacement' | 'rotation', remaining: number, currentKm: number, targetKm: number, tireClassLabel: string } | null>(null);
+  const [tireAlert, setTireAlert] = useState<{
+    show: boolean;
+    kind: 'replacement' | 'rotation';
+    remaining: number;
+    currentKm: number;
+    targetKm: number;
+    tireClassLabel: string;
+    affectedSlots?: TirePositionKey[];
+    affectedLabel?: string;
+  } | null>(null);
   const [maintenanceTab, setMaintenanceTab] = useState<'revisao' | 'pneu'>('revisao');
   const [notificationPermission, setNotificationPermission] = useState<'granted' | 'denied' | 'prompt'>('prompt');
   const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() => {
@@ -1033,6 +1008,8 @@ export default function App() {
             tireLastRotationKm: parsed.tireLastRotationKm ?? 0,
             tireRotationIntervalKm: parsed.tireRotationIntervalKm ?? 10000,
             tireRotationAlertKm: parsed.tireRotationAlertKm ?? 1000,
+            tires: parsed.tires ?? undefined,
+            tireRotationHistory: Array.isArray(parsed.tireRotationHistory) ? parsed.tireRotationHistory : undefined,
             notes: parsed.notes ?? ''
           };
         }
@@ -2566,16 +2543,26 @@ export default function App() {
     }
   }, [carProfile.currentKm, carProfile.nextMaintenanceKm, carProfile.maintenanceIntervalKm, carProfile.maintenanceAlertThresholdKm, carProfile.modelName, carProfile.licensePlate, notificationsEnabled]);
 
-  // Monitoramento de Pneus: Push Ativo para Troca de Pneus e Rodízio
+  // Monitoramento de Pneus: Push Ativo por Posição (4 rodas) + Rodízio
   useEffect(() => {
     const currentKm = Math.round(carProfile.currentKm || 0);
     if (currentKm <= 0) return;
 
-    const tireClassKey: 'economico' | 'intermediario' | 'premium' = carProfile.tireClass || 'intermediario';
+    const tireClassKey: TireClassType = carProfile.tireClass || 'intermediario';
     const classMeta = TIRE_CLASS_INFO[tireClassKey];
     const installKm = Math.round(carProfile.tireInstallKm || 0);
-    const lifespanKm = Math.round(carProfile.tireLifespanKm || classMeta.defaultLifespanKm);
     const changeAlertKm = (carProfile.tireChangeAlertKm && carProfile.tireChangeAlertKm > 0) ? carProfile.tireChangeAlertKm : 3000;
+
+    const slots = resolveTireSlots(carProfile);
+    const roadPositions: Exclude<TirePositionKey, 'spare'>[] = ['fl', 'fr', 'rl', 'rr'];
+    const urgentSlots = roadPositions
+      .map(pos => ({
+        pos,
+        slot: slots[pos],
+        stats: computeTireStats(slots[pos], pos, currentKm, changeAlertKm)
+      }))
+      .filter(item => item.stats.isConfigured && item.stats.remainingKm <= changeAlertKm)
+      .sort((a, b) => a.stats.remainingKm - b.stats.remainingKm);
 
     const lastRotationBase = Math.round(carProfile.tireLastRotationKm || installKm || 0);
     const rotationIntervalKm = Math.round(carProfile.tireRotationIntervalKm || 10000);
@@ -2587,55 +2574,74 @@ export default function App() {
       ? `${carProfile.modelName}${carProfile.licensePlate ? ` (${carProfile.licensePlate})` : ''}`
       : 'Seu veículo';
 
-    let pendingModal: { show: boolean; kind: 'replacement' | 'rotation'; remaining: number; currentKm: number; targetKm: number; tireClassLabel: string } | null = null;
+    let pendingModal: {
+      show: boolean;
+      kind: 'replacement' | 'rotation';
+      remaining: number;
+      currentKm: number;
+      targetKm: number;
+      tireClassLabel: string;
+      affectedSlots?: TirePositionKey[];
+      affectedLabel?: string;
+    } | null = null;
 
-    // 1. Lembrete & Push de Troca de Pneus (baseado na classificação e vida útil)
-    if (installKm > 0 && lifespanKm > 0) {
-      const targetChangeKm = installKm + lifespanKm;
-      const kmToChange = targetChangeKm - currentKm;
-      if (kmToChange <= changeAlertKm) {
-        const level = kmToChange <= 0 ? 'overdue' : kmToChange <= Math.round(changeAlertKm * 0.5) ? 'urgent' : 'warn';
-        const pushKey = `${todayStr}_${targetChangeKm}_${level}`;
-        const lastPush = localStorage.getItem('gkd_tire_change_push_key');
+    // 1. Lembrete & Push de Troca de Pneus (verifica cada um dos 4 pneus montados)
+    if (urgentSlots.length > 0) {
+      const worst = urgentSlots[0];
+      const worstMeta = TIRE_CLASS_INFO[worst.slot.tireClass];
+      const kmToChange = worst.stats.remainingKm;
+      const targetChangeKm = worst.stats.targetKm;
+      const affectedSlots = urgentSlots.map(u => u.pos);
+      const affectedLabel =
+        urgentSlots.length === 4
+          ? 'Todos os 4 pneus'
+          : urgentSlots.map(u => TIRE_POSITION_META[u.pos].short).join(', ');
+      const brandNote = worst.slot.brand?.trim() ? ` • ${worst.slot.brand.trim()}` : '';
 
-        if (notificationsEnabled && lastPush !== pushKey) {
-          localStorage.setItem('gkd_tire_change_push_key', pushKey);
-          const absKm = Math.abs(kmToChange).toLocaleString('pt-BR');
-          const title = kmToChange <= 0
-            ? `🚨 Troca de Pneus Vencida! (+${absKm} km)`
-            : `🛞 Troca de Pneus em ${absKm} km!`;
-          const shortBody = kmToChange <= 0
-            ? `${vehicleLabel}: Pneus (${classMeta.shortLabel}) passaram ${absKm} km da vida útil (${targetChangeKm.toLocaleString('pt-BR')} km).`
-            : `${vehicleLabel}: Faltam ${absKm} km para troca dos pneus (${classMeta.shortLabel}).`;
-          const lines = [
-            title,
-            `🚘 Veículo: ${vehicleLabel}`,
-            `🛞 Classe do Pneu: ${classMeta.label} (${classMeta.rangeLabel})${carProfile.tireModel ? ` • ${carProfile.tireModel}` : ''}`,
-            `📍 Odômetro: ${currentKm.toLocaleString('pt-BR')} km | Alvo Troca: ${targetChangeKm.toLocaleString('pt-BR')} km`,
-            `🛠️ Verifique sulcos (TWI), calibragem, bolhas e alinhamento/balanceamento.`
-          ];
-          sendAppNotification(title, {
-            id: 9003,
-            channelId: 'manutencao',
-            tag: 'gkd-pneu-troca',
-            summaryText: 'Troca de Pneus',
-            body: shortBody,
-            largeBody: lines.join('\n'),
-            inboxList: lines
-          });
-        }
+      const level = kmToChange <= 0 ? 'overdue' : kmToChange <= Math.round(changeAlertKm * 0.5) ? 'urgent' : 'warn';
+      const pushKey = `${todayStr}_${targetChangeKm}_${affectedSlots.join('-')}_${level}`;
+      const lastPush = localStorage.getItem('gkd_tire_change_push_key');
 
-        const lastAlert = localStorage.getItem('gkd_tire_change_alert_date');
-        if (lastAlert !== pushKey) {
-          pendingModal = {
-            show: true,
-            kind: 'replacement',
-            remaining: kmToChange,
-            currentKm,
-            targetKm: targetChangeKm,
-            tireClassLabel: `${classMeta.label} (${classMeta.rangeLabel})`
-          };
-        }
+      if (notificationsEnabled && lastPush !== pushKey) {
+        localStorage.setItem('gkd_tire_change_push_key', pushKey);
+        const absKm = Math.abs(kmToChange).toLocaleString('pt-BR');
+        const title = kmToChange <= 0
+          ? `🚨 Troca de Pneu Vencida! (${affectedLabel})`
+          : `🛞 Troca de Pneu em ${absKm} km! (${affectedLabel})`;
+        const shortBody = kmToChange <= 0
+          ? `${vehicleLabel}: ${affectedLabel} (${worstMeta.shortLabel}) passaram ${absKm} km da vida útil.`
+          : `${vehicleLabel}: Faltam ${absKm} km para troca (${affectedLabel} • ${worstMeta.shortLabel}).`;
+        const lines = [
+          title,
+          `🚘 Veículo: ${vehicleLabel}`,
+          `📍 Pneu(s): ${affectedLabel}${brandNote}`,
+          `🛞 Classe: ${worstMeta.label} (${worstMeta.rangeLabel})`,
+          `⏱️ Odômetro: ${currentKm.toLocaleString('pt-BR')} km | Alvo Troca: ${targetChangeKm.toLocaleString('pt-BR')} km`,
+          `🛠️ Verifique sulcos (TWI), calibragem, bolhas e alinhamento/balanceamento.`
+        ];
+        sendAppNotification(title, {
+          id: 9003,
+          channelId: 'manutencao',
+          tag: 'gkd-pneu-troca',
+          summaryText: 'Troca de Pneus',
+          body: shortBody,
+          largeBody: lines.join('\n'),
+          inboxList: lines
+        });
+      }
+
+      const lastAlert = localStorage.getItem('gkd_tire_change_alert_date');
+      if (lastAlert !== pushKey) {
+        pendingModal = {
+          show: true,
+          kind: 'replacement',
+          remaining: kmToChange,
+          currentKm,
+          targetKm: targetChangeKm,
+          tireClassLabel: `${worstMeta.label} (${worstMeta.rangeLabel})`,
+          affectedSlots,
+          affectedLabel
+        };
       }
     }
 
@@ -2702,6 +2708,7 @@ export default function App() {
     carProfile.tireLastRotationKm,
     carProfile.tireRotationIntervalKm,
     carProfile.tireRotationAlertKm,
+    carProfile.tires,
     carProfile.modelName,
     carProfile.licensePlate,
     notificationsEnabled
@@ -10095,6 +10102,12 @@ export default function App() {
               </p>
 
               <div className="bg-zinc-900/80 rounded-xl p-3 border border-zinc-800 space-y-2 text-xs">
+                {tireAlert.affectedLabel && (
+                  <div className="flex justify-between items-center pb-1 border-b border-zinc-800/80">
+                    <span className="text-zinc-500 uppercase font-bold text-[9px] tracking-wider">Posição</span>
+                    <span className="text-orange-300 font-bold">{tireAlert.affectedLabel}</span>
+                  </div>
+                )}
                 <div className="flex justify-between items-center">
                   <span className="text-zinc-500 uppercase font-bold text-[9px] tracking-wider">Classe</span>
                   <span className="text-cyan-300 font-bold">{tireAlert.tireClassLabel}</span>
@@ -10117,21 +10130,49 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   const curKm = tireAlert.currentKm;
+                  const nowIso = new Date().toISOString().split('T')[0];
                   if (tireAlert.kind === 'rotation') {
-                    setCarProfile(prev => ({ ...prev, tireLastRotationKm: curKm }));
+                    setCarProfile(prev => ({
+                      ...prev,
+                      tireLastRotationKm: curKm,
+                      tireRotationHistory: [
+                        { date: nowIso, km: curKm, pattern: 'Rodízio confirmado' },
+                        ...(prev.tireRotationHistory || [])
+                      ].slice(0, 12)
+                    }));
                     localStorage.removeItem('gkd_tire_rotation_push_key');
                     localStorage.removeItem('gkd_tire_rotation_alert_date');
                     setSweepNotification(`🔄 Rodízio registrado em ${curKm.toLocaleString('pt-BR')} km!`);
                   } else {
-                    setCarProfile(prev => ({
-                      ...prev,
-                      tireInstallKm: curKm,
-                      tireLastRotationKm: curKm
-                    }));
+                    const targets: TirePositionKey[] =
+                      tireAlert.affectedSlots && tireAlert.affectedSlots.length > 0
+                        ? tireAlert.affectedSlots
+                        : ['fl', 'fr', 'rl', 'rr'];
+                    setCarProfile(prev => {
+                      const nextSlots = resolveTireSlots(prev);
+                      targets.forEach(pos => {
+                        if (pos !== 'spare') {
+                          nextSlots[pos] = {
+                            ...nextSlots[pos],
+                            installKm: curKm > 0 ? curKm : 1,
+                            extraUsedKm: 0
+                          };
+                        }
+                      });
+                      const allFour = targets.length >= 4;
+                      return {
+                        ...prev,
+                        tireInstallKm: allFour ? curKm : prev.tireInstallKm,
+                        tireLastRotationKm: allFour ? curKm : prev.tireLastRotationKm,
+                        tires: nextSlots
+                      };
+                    });
                     localStorage.removeItem('gkd_tire_change_push_key');
                     localStorage.removeItem('gkd_tire_change_alert_date');
-                    localStorage.removeItem('gkd_tire_rotation_push_key');
-                    localStorage.removeItem('gkd_tire_rotation_alert_date');
+                    if (targets.length >= 4) {
+                      localStorage.removeItem('gkd_tire_rotation_push_key');
+                      localStorage.removeItem('gkd_tire_rotation_alert_date');
+                    }
                     setSweepNotification(`🛞 Troca de pneus registrada em ${curKm.toLocaleString('pt-BR')} km!`);
                   }
                   setTireAlert(null);
@@ -10152,7 +10193,8 @@ export default function App() {
                   } else {
                     const changeAlertKm = (carProfile.tireChangeAlertKm && carProfile.tireChangeAlertKm > 0) ? carProfile.tireChangeAlertKm : 3000;
                     const level = tireAlert.remaining <= 0 ? 'overdue' : tireAlert.remaining <= Math.round(changeAlertKm * 0.5) ? 'urgent' : 'warn';
-                    localStorage.setItem('gkd_tire_change_alert_date', `${todayStr}_${tireAlert.targetKm}_${level}`);
+                    const slotKey = tireAlert.affectedSlots && tireAlert.affectedSlots.length > 0 ? `_${tireAlert.affectedSlots.join('-')}` : '';
+                    localStorage.setItem('gkd_tire_change_alert_date', `${todayStr}_${tireAlert.targetKm}${slotKey}_${level}`);
                   }
                   setTireAlert(null);
                 }}
@@ -10836,13 +10878,15 @@ export default function App() {
                       <span>🛞 Pneu & Rodízio</span>
                       {(() => {
                         const cKm = Math.round(carProfile.currentKm || 0);
-                        const instKm = Math.round(carProfile.tireInstallKm || 0);
-                        const lifeKm = Math.round(carProfile.tireLifespanKm || TIRE_CLASS_INFO[carProfile.tireClass || 'intermediario'].defaultLifespanKm);
                         const chAlert = carProfile.tireChangeAlertKm || 3000;
-                        const rotBase = Math.round(carProfile.tireLastRotationKm || instKm || 0);
+                        const slots = resolveTireSlots(carProfile);
+                        const warnSwap = cKm > 0 && (['fl', 'fr', 'rl', 'rr'] as const).some(pos => {
+                          const st = computeTireStats(slots[pos], pos, cKm, chAlert);
+                          return st.isConfigured && (st.isOverdue || st.isWarning);
+                        });
+                        const rotBase = Math.round(carProfile.tireLastRotationKm || carProfile.tireInstallKm || 0);
                         const rotInt = Math.round(carProfile.tireRotationIntervalKm || 10000);
                         const rotAlert = carProfile.tireRotationAlertKm || 1000;
-                        const warnSwap = cKm > 0 && instKm > 0 && (instKm + lifeKm - cKm) <= chAlert;
                         const warnRot = cKm > 0 && rotBase > 0 && rotInt > 0 && (rotBase + rotInt - cKm) <= rotAlert;
                         return (warnSwap || warnRot) ? (
                           <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" title="Alerta de pneu ou rodízio ativo" />
@@ -11004,316 +11048,16 @@ export default function App() {
                   </>
                 )}
 
-                {maintenanceTab === 'pneu' && (() => {
-                  const currentTireClass: 'economico' | 'intermediario' | 'premium' = carProfile.tireClass || 'intermediario';
-                  const classMeta = TIRE_CLASS_INFO[currentTireClass];
-                  const curKm = Math.round(carProfile.currentKm || 0);
-                  const installKm = Math.round(carProfile.tireInstallKm || 0);
-                  const lifespanKm = Math.round(carProfile.tireLifespanKm || classMeta.defaultLifespanKm);
-                  const changeAlertKm = (carProfile.tireChangeAlertKm && carProfile.tireChangeAlertKm > 0) ? carProfile.tireChangeAlertKm : 3000;
-
-                  const usedTireKm = installKm > 0 ? Math.max(0, curKm - installKm) : 0;
-                  const targetSwapKm = installKm > 0 ? installKm + lifespanKm : 0;
-                  const remainingSwapKm = targetSwapKm > 0 ? targetSwapKm - curKm : lifespanKm;
-                  const swapPct = installKm > 0 && lifespanKm > 0 ? Math.min(100, Math.max(0, (usedTireKm / lifespanKm) * 100)) : 0;
-
-                  const lastRotKm = Math.round(carProfile.tireLastRotationKm || installKm || 0);
-                  const rotInterval = Math.round(carProfile.tireRotationIntervalKm || 10000);
-                  const rotAlertKm = (carProfile.tireRotationAlertKm && carProfile.tireRotationAlertKm > 0) ? carProfile.tireRotationAlertKm : 1000;
-                  const usedRotKm = lastRotKm > 0 ? Math.max(0, curKm - lastRotKm) : 0;
-                  const targetRotKm = lastRotKm > 0 && rotInterval > 0 ? lastRotKm + rotInterval : 0;
-                  const remainingRotKm = targetRotKm > 0 ? targetRotKm - curKm : rotInterval;
-                  const rotPct = lastRotKm > 0 && rotInterval > 0 ? Math.min(100, Math.max(0, (usedRotKm / rotInterval) * 100)) : 0;
-
-                  return (
-                    <div className="space-y-4">
-                      {/* Classificação dos Pneus */}
-                      <div className="space-y-2">
-                        <label className="block text-xs font-bold text-cyan-300 uppercase tracking-wider">
-                          Classificação do Pneu (Durabilidade Esperada)
-                        </label>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                          {(['economico', 'intermediario', 'premium'] as const).map((tierKey) => {
-                            const meta = TIRE_CLASS_INFO[tierKey];
-                            const selected = currentTireClass === tierKey;
-                            return (
-                              <button
-                                key={tierKey}
-                                type="button"
-                                onClick={() => setCarProfile(prev => ({
-                                  ...prev,
-                                  tireClass: tierKey,
-                                  tireLifespanKm: meta.defaultLifespanKm
-                                }))}
-                                className={`p-3 rounded-xl border text-left transition-all cursor-pointer space-y-1 ${
-                                  selected
-                                    ? 'bg-cyan-500/15 border-cyan-400 text-cyan-100 shadow-md shadow-cyan-950/40'
-                                    : 'bg-zinc-900/70 border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
-                                }`}
-                              >
-                                <div className="flex items-center justify-between gap-1">
-                                  <span className="text-xs font-black">{meta.label}</span>
-                                  {selected && <Check className="w-3.5 h-3.5 text-cyan-400 shrink-0" />}
-                                </div>
-                                <span className={`text-[11px] font-mono font-bold block ${selected ? 'text-cyan-300' : 'text-zinc-300'}`}>
-                                  {meta.rangeLabel}
-                                </span>
-                                <span className="text-[10px] text-zinc-400 leading-tight block">
-                                  {meta.desc.split('•')[0].trim()}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      {/* Marca/Modelo + Troca de Pneus */}
-                      <div className="bg-[#0e1117] border border-cyan-500/25 rounded-2xl p-3.5 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <span className="text-xs font-black text-zinc-100 flex items-center gap-1.5">
-                              <span>🛞 Troca & Vida Útil dos Pneus</span>
-                              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                                {classMeta.rangeLabel}
-                              </span>
-                            </span>
-                            <p className="text-[10px] text-zinc-400 mt-0.5">
-                              Acompanhe os KM rodados desde a instalação e receba push próximo da troca.
-                            </p>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setCarProfile(prev => ({
-                                ...prev,
-                                tireInstallKm: curKm,
-                                tireLastRotationKm: curKm
-                              }));
-                              localStorage.removeItem('gkd_tire_change_push_key');
-                              localStorage.removeItem('gkd_tire_change_alert_date');
-                              localStorage.removeItem('gkd_tire_rotation_push_key');
-                              localStorage.removeItem('gkd_tire_rotation_alert_date');
-                              setSweepNotification(`🛞 Pneus novos registrados no odômetro ${curKm.toLocaleString('pt-BR')} km!`);
-                              setTimeout(() => setSweepNotification(null), 4000);
-                            }}
-                            className="text-[11px] px-2.5 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 font-bold transition-colors cursor-pointer shrink-0"
-                            title="Definir KM atual do odômetro como troca de pneus novos"
-                          >
-                            Troquei Pneus Agora ({curKm.toLocaleString('pt-BR')} km)
-                          </button>
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                          <div>
-                            <label className="block text-[11px] font-medium text-zinc-300 mb-1">
-                              Marca / Modelo (Opcional)
-                            </label>
-                            <input
-                              type="text"
-                              value={carProfile.tireModel || ''}
-                              onChange={(e) => setCarProfile(prev => ({ ...prev, tireModel: e.target.value }))}
-                              placeholder="Ex: Michelin Primacy"
-                              className="w-full bg-[#141822] border border-zinc-800 focus:border-cyan-400 rounded-xl px-3 py-2 text-xs text-zinc-100 outline-none transition-colors"
-                            />
-                          </div>
-
-                          <div>
-                            <label className="block text-[11px] font-medium text-zinc-300 mb-1">
-                              KM da Instalação
-                            </label>
-                            <input
-                              type="number"
-                              value={carProfile.tireInstallKm || ''}
-                              onChange={(e) => setCarProfile(prev => ({ ...prev, tireInstallKm: parseInt(e.target.value, 10) || 0 }))}
-                              placeholder={`Ex: ${curKm > 0 ? curKm : 150000}`}
-                              className="w-full bg-[#141822] border border-zinc-800 focus:border-cyan-400 rounded-xl px-3 py-2 text-xs font-mono text-zinc-100 outline-none transition-colors"
-                            />
-                          </div>
-
-                          <div>
-                            <label className="block text-[11px] font-medium text-zinc-300 mb-1">
-                              Vida Útil Alvo (KM)
-                            </label>
-                            <input
-                              type="number"
-                              value={carProfile.tireLifespanKm || ''}
-                              onChange={(e) => setCarProfile(prev => ({ ...prev, tireLifespanKm: parseInt(e.target.value, 10) || 0 }))}
-                              placeholder={String(classMeta.defaultLifespanKm)}
-                              className="w-full bg-[#141822] border border-zinc-800 focus:border-cyan-400 rounded-xl px-3 py-2 text-xs font-mono text-zinc-100 outline-none transition-colors"
-                            />
-                          </div>
-
-                          <div>
-                            <label className="block text-[11px] font-medium text-zinc-300 mb-1">
-                              Lembrete Troca (KM antes)
-                            </label>
-                            <input
-                              type="number"
-                              value={carProfile.tireChangeAlertKm || ''}
-                              onChange={(e) => setCarProfile(prev => ({ ...prev, tireChangeAlertKm: parseInt(e.target.value, 10) || 0 }))}
-                              placeholder="Ex: 3000"
-                              className="w-full bg-[#141822] border border-zinc-800 focus:border-cyan-400 rounded-xl px-3 py-2 text-xs font-mono text-zinc-100 outline-none transition-colors"
-                            />
-                          </div>
-                        </div>
-
-                        {installKm > 0 && (
-                          <div className="bg-[#141822] border border-zinc-800 rounded-xl p-2.5 space-y-1.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-                              <span className="text-zinc-300">
-                                Rodados com o jogo: <strong className="text-cyan-300">{usedTireKm.toLocaleString('pt-BR')} km</strong> / {lifespanKm.toLocaleString('pt-BR')} km
-                              </span>
-                              <span className={`font-bold ${
-                                remainingSwapKm <= 0
-                                  ? 'text-rose-400'
-                                  : remainingSwapKm <= changeAlertKm
-                                  ? 'text-amber-400'
-                                  : 'text-emerald-400'
-                              }`}>
-                                {remainingSwapKm <= 0
-                                  ? `Troca vencida (+${Math.abs(remainingSwapKm).toLocaleString('pt-BR')} km)`
-                                  : `Faltam ${remainingSwapKm.toLocaleString('pt-BR')} km (Alvo: ${targetSwapKm.toLocaleString('pt-BR')} km)`}
-                              </span>
-                            </div>
-                            <div className="w-full h-2 bg-zinc-900 rounded-full overflow-hidden">
-                              <div
-                                className={`h-full transition-all duration-300 ${
-                                  remainingSwapKm <= 0
-                                    ? 'bg-rose-500'
-                                    : remainingSwapKm <= changeAlertKm
-                                    ? 'bg-amber-400'
-                                    : 'bg-cyan-400'
-                                }`}
-                                style={{ width: `${swapPct}%` }}
-                              />
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Rodízio de Pneus & Lembrete */}
-                      <div className="bg-[#0e1117] border border-emerald-500/25 rounded-2xl p-3.5 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <span className="text-xs font-black text-zinc-100 flex items-center gap-1.5">
-                              <span>🔄 Rodízio de Pneus</span>
-                            </span>
-                            <p className="text-[10px] text-zinc-400 mt-0.5">
-                              Registre cada rodízio para evitar desgaste irregular e receber lembretes push.
-                            </p>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setCarProfile(prev => ({ ...prev, tireLastRotationKm: curKm }));
-                              localStorage.removeItem('gkd_tire_rotation_push_key');
-                              localStorage.removeItem('gkd_tire_rotation_alert_date');
-                              setSweepNotification(`🔄 Rodízio de pneus registrado em ${curKm.toLocaleString('pt-BR')} km!`);
-                              setTimeout(() => setSweepNotification(null), 4000);
-                            }}
-                            className="text-[11px] px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-black transition-colors cursor-pointer shrink-0 shadow-md shadow-emerald-500/20"
-                          >
-                            Realizar Rodízio Agora ({curKm.toLocaleString('pt-BR')} km)
-                          </button>
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                          <div>
-                            <label className="block text-[11px] font-medium text-zinc-300 mb-1">
-                              KM do Último Rodízio
-                            </label>
-                            <input
-                              type="number"
-                              value={carProfile.tireLastRotationKm || ''}
-                              onChange={(e) => setCarProfile(prev => ({ ...prev, tireLastRotationKm: parseInt(e.target.value, 10) || 0 }))}
-                              placeholder={`Ex: ${installKm || curKm || 160000}`}
-                              className="w-full bg-[#141822] border border-zinc-800 focus:border-emerald-400 rounded-xl px-3 py-2 text-xs font-mono text-zinc-100 outline-none transition-colors"
-                            />
-                          </div>
-
-                          <div>
-                            <div className="flex items-center justify-between mb-1">
-                              <label className="text-[11px] font-medium text-zinc-300">
-                                Intervalo Rodízio (KM)
-                              </label>
-                              <div className="flex gap-1">
-                                {[5000, 8000, 10000].map(val => (
-                                  <button
-                                    key={val}
-                                    type="button"
-                                    onClick={() => setCarProfile(prev => ({ ...prev, tireRotationIntervalKm: val }))}
-                                    className={`text-[9px] px-1.5 py-0.5 rounded font-mono font-bold cursor-pointer border ${
-                                      rotInterval === val
-                                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                                        : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200'
-                                    }`}
-                                  >
-                                    {val / 1000}k
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-                            <input
-                              type="number"
-                              value={carProfile.tireRotationIntervalKm || ''}
-                              onChange={(e) => setCarProfile(prev => ({ ...prev, tireRotationIntervalKm: parseInt(e.target.value, 10) || 0 }))}
-                              placeholder="Ex: 10000"
-                              className="w-full bg-[#141822] border border-zinc-800 focus:border-emerald-400 rounded-xl px-3 py-2 text-xs font-mono text-zinc-100 outline-none transition-colors"
-                            />
-                          </div>
-
-                          <div>
-                            <label className="block text-[11px] font-medium text-zinc-300 mb-1">
-                              Lembrete Rodízio (KM antes)
-                            </label>
-                            <input
-                              type="number"
-                              value={carProfile.tireRotationAlertKm || ''}
-                              onChange={(e) => setCarProfile(prev => ({ ...prev, tireRotationAlertKm: parseInt(e.target.value, 10) || 0 }))}
-                              placeholder="Ex: 1000"
-                              className="w-full bg-[#141822] border border-zinc-800 focus:border-emerald-400 rounded-xl px-3 py-2 text-xs font-mono text-zinc-100 outline-none transition-colors"
-                            />
-                          </div>
-                        </div>
-
-                        {lastRotKm > 0 && rotInterval > 0 && (
-                          <div className="bg-[#141822] border border-zinc-800 rounded-xl p-2.5 space-y-1.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-                              <span className="text-zinc-300">
-                                Desde último rodízio: <strong className="text-emerald-300">{usedRotKm.toLocaleString('pt-BR')} km</strong> / {rotInterval.toLocaleString('pt-BR')} km
-                              </span>
-                              <span className={`font-bold ${
-                                remainingRotKm <= 0
-                                  ? 'text-rose-400'
-                                  : remainingRotKm <= rotAlertKm
-                                  ? 'text-amber-400'
-                                  : 'text-emerald-400'
-                              }`}>
-                                {remainingRotKm <= 0
-                                  ? `Rodízio atrasado (+${Math.abs(remainingRotKm).toLocaleString('pt-BR')} km)`
-                                  : `Próximo em ${remainingRotKm.toLocaleString('pt-BR')} km (Alvo: ${targetRotKm.toLocaleString('pt-BR')} km)`}
-                              </span>
-                            </div>
-                            <div className="w-full h-2 bg-zinc-900 rounded-full overflow-hidden">
-                              <div
-                                className={`h-full transition-all duration-300 ${
-                                  remainingRotKm <= 0
-                                    ? 'bg-rose-500'
-                                    : remainingRotKm <= rotAlertKm
-                                    ? 'bg-amber-400'
-                                    : 'bg-emerald-400'
-                                }`}
-                                style={{ width: `${rotPct}%` }}
-                              />
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })()}
+                {maintenanceTab === 'pneu' && (
+                  <TireManagementSection
+                    carProfile={carProfile}
+                    setCarProfile={setCarProfile}
+                    onNotify={(msg) => {
+                      setSweepNotification(msg);
+                      setTimeout(() => setSweepNotification(null), 4000);
+                    }}
+                  />
+                )}
 
                 {/* Card Status de Notificações Push (Revisão, Preventivas, Pneus & Rodízio) */}
                 <div className="bg-[#0e1117] border border-blue-500/25 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
