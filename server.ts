@@ -1,7 +1,7 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import heicConvert from "heic-convert";
 import { initializeApp } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
@@ -331,6 +331,113 @@ Retorne estritamente um objeto JSON válido (sem tags markdown, sem explicaçõe
       return res.status(429).json({ error: "Cota do Gemini excedida (Resource Exhausted). Por favor, aguarde o reset do limite da API ou verifique seu plano em https://ai.google.dev/gemini-api/docs/rate-limits." });
     }
     res.status(500).json({ error: msg });
+  }
+});
+
+app.post("/api/ipva-rules", async (req, res) => {
+  try {
+    const { uf, stateName, year, vehicleModel, vehicleType } = req.body || {};
+    const cleanUf = String(uf || "SP").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2);
+    const targetYear = Number(year) || new Date().getFullYear() + (new Date().getMonth() === 11 ? 1 : 0);
+    const cleanState = String(stateName || cleanUf);
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(400).json({ error: "GEMINI_API_KEY não configurada no servidor para busca online da SEFAZ." });
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+
+    const isElectric = vehicleType === "eletrico";
+    const vehicleDesc = vehicleModel
+      ? `${vehicleModel} (${isElectric ? "veículo elétrico" : "automóvel de passeio"})`
+      : isElectric
+      ? "automóvel de passeio elétrico"
+      : "automóvel de passeio";
+
+    const prompt = `Pesquise as regras oficiais atualizadas da SEFAZ-${cleanUf} (${cleanState}) para o pagamento do IPVA ${targetYear} de ${vehicleDesc}.
+Precisamos saber:
+1. Alíquota padrão do IPVA para automóvel de passeio em ${cleanUf} (em %; caso o estado tenha isenção ou alíquota reduzida específica para elétricos, informe na observação e indique se a alíquota aplicável é diferente).
+2. Desconto para pagamento à vista em cota única (em %, ex: 3 para 3%, ou 0 se não houver desconto à vista).
+3. Em até quantas parcelas mensais sem juros pode ser dividido o IPVA ${targetYear} na SEFAZ-${cleanUf} (número inteiro, ex: 5, 6, 3, 10).
+4. Um resumo claro e direto em português (2 frases no máximo), no estilo:
+"SEFAZ-${cleanUf} (alíquota padrão X%) oferece Y% à vista em [mês/cota única] ou até Zx sem juros. Consulte sempre o portal oficial da SEFAZ-${cleanUf} para confirmar o valor venal e as datas de ${targetYear}."
+
+Responda ESTRITAMENTE com um único objeto JSON válido (sem texto extra antes ou depois) no formato:
+{
+  "aliquotaPct": 4,
+  "cashDiscountPct": 3,
+  "maxInstallmentsNoInterest": 5,
+  "summaryNote": "..."
+}`;
+
+    const response = await ai.models.generateContent({
+      model: "gemini-4-hydrogen",
+      contents: prompt,
+      config: {
+        tools: [{ googleSearch: {} }],
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    });
+
+    const rawText = (response.text || "").trim();
+    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      return res.status(502).json({ error: "Não foi possível interpretar a resposta da busca da SEFAZ. Tente novamente." });
+    }
+
+    const parsed = JSON.parse(jsonMatch[0]);
+
+    const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+    const sources: Array<{ title: string; uri: string }> = [];
+    const seenUris = new Set<string>();
+    for (const chunk of chunks as any[]) {
+      const uri = chunk?.web?.uri;
+      const title = chunk?.web?.title;
+      if (uri && !seenUris.has(uri)) {
+        seenUris.add(uri);
+        sources.push({
+          title: title || `Portal SEFAZ-${cleanUf}`,
+          uri,
+        });
+      }
+      if (sources.length >= 3) break;
+    }
+
+    const aliquotaPct = Number.isFinite(Number(parsed.aliquotaPct)) ? Math.max(0, Math.min(10, Number(parsed.aliquotaPct))) : 4;
+    const cashDiscountPct = Number.isFinite(Number(parsed.cashDiscountPct)) ? Math.max(0, Math.min(50, Number(parsed.cashDiscountPct))) : 0;
+    const maxInstallmentsNoInterest = Number.isFinite(Number(parsed.maxInstallmentsNoInterest))
+      ? Math.max(1, Math.min(12, Math.round(Number(parsed.maxInstallmentsNoInterest))))
+      : 1;
+
+    return res.json({
+      uf: cleanUf,
+      stateName: cleanState,
+      year: targetYear,
+      aliquotaPct,
+      cashDiscountPct,
+      maxInstallmentsNoInterest,
+      summaryNote: String(parsed.summaryNote || `Regras SEFAZ-${cleanUf} para IPVA ${targetYear}.`),
+      isLiveSearch: true,
+      sources,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (e: any) {
+    console.error("[server] /api/ipva-rules error:", e);
+    const msg = e.message || String(e);
+    if (msg.includes("ResourceExhausted") || msg.includes("quota") || msg.includes("resource_exhausted") || e.status === 429) {
+      return res.status(429).json({
+        error: "Cota do Gemini excedida (Resource Exhausted). Aguarde o reset do limite da API ou verifique seu plano em https://ai.google.dev/gemini-api/docs/rate-limits.",
+      });
+    }
+    return res.status(500).json({ error: msg });
   }
 });
 

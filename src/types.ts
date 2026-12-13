@@ -87,6 +87,10 @@ export interface CarProfile {
   maintenanceAlertThresholdKm?: number;
   fipeValue?: number;
   financingBalance?: number;
+  ipvaStateUf?: string;
+  ipvaValue?: number;
+  ipvaYear?: number;
+  ipvaCustomRules?: IpvaPaymentRule;
   tireClass?: TireClassType;
   tireModel?: string;
   tireInstallKm?: number;
@@ -98,6 +102,24 @@ export interface CarProfile {
   tires?: TireSlotsMap;
   tireRotationHistory?: Array<{ date: string; km: number; pattern: string }>;
   notes?: string;
+}
+
+export interface IpvaSourceLink {
+  title: string;
+  uri: string;
+}
+
+export interface IpvaPaymentRule {
+  uf: string;
+  stateName: string;
+  year: number;
+  aliquotaPct: number;
+  cashDiscountPct: number;
+  maxInstallmentsNoInterest: number;
+  summaryNote: string;
+  isLiveSearch?: boolean;
+  sources?: IpvaSourceLink[];
+  updatedAt?: string;
 }
 
 export type TireClassType = 'economico' | 'intermediario' | 'premium';

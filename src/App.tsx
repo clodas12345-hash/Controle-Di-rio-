@@ -9,7 +9,8 @@ import { DeepSweepModal, DeepSweepReport } from './components/DeepSweepModal';
 import { MultimodalAiModal } from './components/MultimodalAiModal';
 import { ConflictResolverModal, ConflictData } from './components/ConflictResolverModal';
 import { TireManagementSection, TIRE_CLASS_INFO, TIRE_POSITION_META, resolveTireSlots, computeTireStats } from './components/TireManagementSection';
-import { TireClassType, TirePositionKey, TireSlotsMap } from './types';
+import { TireClassType, TirePositionKey, TireSlotsMap, IpvaPaymentRule } from './types';
+import { BRAZILIAN_STATES_IPVA, isIpvaSeasonalWindow, getStateBaselineIpvaRule, calculateIpvaFromFipe, searchStateIpvaPaymentForms } from './services/ipvaService';
 import { requestNotificationPermission, sendAppNotification, ensureNotificationChannels, getNotificationPermissionStatus } from './services/notificationService';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
@@ -79,7 +80,8 @@ import {
   RefreshCw,
   Eye,
   Filter,
-  Bell
+  Bell,
+  ExternalLink
 } from 'lucide-react';
 import { DEFAULT_CAR_PROFILE, DEFAULT_FIXED_EXPENSES_BY_MONTH, DEFAULT_DAILY_LOGS } from './defaultBackupData';
 import { motion } from 'motion/react';
@@ -186,6 +188,10 @@ interface CarProfile {
   maintenanceAlertThresholdKm?: number;
   fipeValue?: number;
   financingBalance?: number;
+  ipvaStateUf?: string;
+  ipvaValue?: number;
+  ipvaYear?: number;
+  ipvaCustomRules?: IpvaPaymentRule;
   tireClass?: TireClassType;
   tireModel?: string;
   tireInstallKm?: number;
@@ -219,6 +225,9 @@ const INITIAL_CAR_PROFILE: CarProfile = {
   nextMaintenanceKm: '10.000 KM',
   fipeValue: 0,
   financingBalance: 0,
+  ipvaStateUf: 'SP',
+  ipvaValue: 0,
+  ipvaYear: 0,
   tireClass: 'intermediario',
   tireModel: '',
   tireInstallKm: 0,
@@ -250,6 +259,9 @@ export const TRULY_BLANK_CAR_PROFILE: CarProfile = {
   nextMaintenanceKm: '',
   fipeValue: 0,
   financingBalance: 0,
+  ipvaStateUf: 'SP',
+  ipvaValue: 0,
+  ipvaYear: 0,
   tireClass: 'intermediario',
   tireModel: '',
   tireInstallKm: 0,
@@ -281,6 +293,9 @@ export const BLANK_CAR_PROFILE: CarProfile = {
   nextMaintenanceKm: '',
   fipeValue: 0,
   financingBalance: 0,
+  ipvaStateUf: 'SP',
+  ipvaValue: 0,
+  ipvaYear: 0,
   tireClass: 'intermediario',
   tireModel: '',
   tireInstallKm: 0,
@@ -1000,6 +1015,10 @@ export default function App() {
             maintenanceAlertThresholdKm: parsed.maintenanceAlertThresholdKm ?? 2000,
             fipeValue: parsed.fipeValue ?? DEFAULT_CAR_PROFILE.fipeValue,
             financingBalance: parsed.financingBalance ?? DEFAULT_CAR_PROFILE.financingBalance,
+            ipvaStateUf: parsed.ipvaStateUf ?? 'SP',
+            ipvaValue: parsed.ipvaValue ?? 0,
+            ipvaYear: parsed.ipvaYear ?? 0,
+            ipvaCustomRules: parsed.ipvaCustomRules ?? undefined,
             tireClass: parsed.tireClass ?? 'intermediario',
             tireModel: parsed.tireModel ?? '',
             tireInstallKm: parsed.tireInstallKm ?? 0,
@@ -1692,6 +1711,79 @@ export default function App() {
   const [fipeAlternatives, setFipeAlternatives] = useState<FipeAlternativeModel[]>([]);
   const [fipeDetails, setFipeDetails] = useState<{ brandCode: string; modelFullName: string; refMonth: string; fipeCode: string } | null>(null);
 
+  // IPVA Sazonal (Surge em Dezembro para o ano seguinte e permanece durante Janeiro; desaparece de Fev a Nov)
+  const ipvaSeason = useMemo(() => isIpvaSeasonalWindow(), [isCarModalOpen]);
+  const [ipvaInputStr, setIpvaInputStr] = useState<string>('');
+  const [ipvaManualEdited, setIpvaManualEdited] = useState<boolean>(false);
+  const [isFetchingIpva, setIsFetchingIpva] = useState<boolean>(false);
+  const [ipvaErrorMsg, setIpvaErrorMsg] = useState<string | null>(null);
+
+  const activeIpvaUf = (carProfile.ipvaStateUf || 'SP').toUpperCase();
+  const activeIpvaRule = useMemo<IpvaPaymentRule>(() => {
+    const saved = carProfile.ipvaCustomRules;
+    if (saved && saved.uf === activeIpvaUf && saved.year === ipvaSeason.targetYear) {
+      return saved;
+    }
+    return getStateBaselineIpvaRule(activeIpvaUf, ipvaSeason.targetYear);
+  }, [carProfile.ipvaCustomRules, activeIpvaUf, ipvaSeason.targetYear]);
+
+  const handleChangeIpvaUf = (newUf: string) => {
+    const cleanUf = newUf.toUpperCase();
+    const saved = carProfile.ipvaCustomRules;
+    const ruleForUf =
+      saved && saved.uf === cleanUf && saved.year === ipvaSeason.targetYear
+        ? saved
+        : getStateBaselineIpvaRule(cleanUf, ipvaSeason.targetYear);
+
+    const fipeVal = carProfile.fipeValue || 0;
+    const nextIpvaVal = !ipvaManualEdited && fipeVal > 0
+      ? calculateIpvaFromFipe(fipeVal, ruleForUf.aliquotaPct)
+      : (carProfile.ipvaValue || 0);
+
+    setIpvaErrorMsg(null);
+    setCarProfile(prev => ({
+      ...prev,
+      ipvaStateUf: cleanUf,
+      ...( !ipvaManualEdited && fipeVal > 0 ? { ipvaValue: nextIpvaVal, ipvaYear: ipvaSeason.targetYear } : {} )
+    }));
+    if (!ipvaManualEdited && fipeVal > 0) {
+      setIpvaInputStr(formatMoneyValue(nextIpvaVal));
+    }
+  };
+
+  const handleSearchIpvaPaymentForms = async () => {
+    setIsFetchingIpva(true);
+    setIpvaErrorMsg(null);
+    try {
+      const rule = await searchStateIpvaPaymentForms({
+        uf: activeIpvaUf,
+        year: ipvaSeason.targetYear,
+        fipeValue: carProfile.fipeValue,
+        vehicleModel: carProfile.modelName,
+        vehicleType: carProfile.vehicleType
+      });
+
+      const fipeVal = carProfile.fipeValue || 0;
+      const autoIpva = !ipvaManualEdited && fipeVal > 0
+        ? calculateIpvaFromFipe(fipeVal, rule.aliquotaPct)
+        : (carProfile.ipvaValue || 0);
+
+      setCarProfile(prev => ({
+        ...prev,
+        ipvaStateUf: rule.uf,
+        ipvaCustomRules: rule,
+        ...(!ipvaManualEdited && fipeVal > 0 ? { ipvaValue: autoIpva, ipvaYear: ipvaSeason.targetYear } : {})
+      }));
+      if (!ipvaManualEdited && fipeVal > 0) {
+        setIpvaInputStr(formatMoneyValue(autoIpva));
+      }
+    } catch (err: any) {
+      setIpvaErrorMsg(err?.message || 'Não foi possível buscar as regras atuais da SEFAZ.');
+    } finally {
+      setIsFetchingIpva(false);
+    }
+  };
+
   const handleAutoFetchFipe = async (overrideModel?: string, overrideYear?: string) => {
     const modelToSearch = overrideModel !== undefined ? overrideModel : carProfile.modelName;
     const yearToSearch = overrideYear !== undefined ? overrideYear : carProfile.manufactureYear;
@@ -1849,6 +1941,20 @@ export default function App() {
       setFinancingInputStr(carProfile.financingBalance && carProfile.financingBalance > 0 ? formatMoneyValue(carProfile.financingBalance) : '');
       setFipeStatusMessage(null);
       setFipeAlternatives([]);
+      setIpvaErrorMsg(null);
+      setIpvaManualEdited(false);
+
+      if (ipvaSeason.visible) {
+        if (carProfile.ipvaYear === ipvaSeason.targetYear && carProfile.ipvaValue && carProfile.ipvaValue > 0) {
+          setIpvaInputStr(formatMoneyValue(carProfile.ipvaValue));
+        } else if (carProfile.fipeValue && carProfile.fipeValue > 0) {
+          const calc = calculateIpvaFromFipe(carProfile.fipeValue, activeIpvaRule.aliquotaPct);
+          setIpvaInputStr(formatMoneyValue(calc));
+          setCarProfile(prev => ({ ...prev, ipvaValue: calc, ipvaYear: ipvaSeason.targetYear }));
+        } else {
+          setIpvaInputStr('');
+        }
+      }
       
       // Busca automática se tiver nome do carro e valor ainda não definido
       if (carProfile.modelName && carProfile.modelName.trim().length >= 2 && (!carProfile.fipeValue || carProfile.fipeValue === 0)) {
@@ -1856,6 +1962,19 @@ export default function App() {
       }
     }
   }, [isCarModalOpen]);
+
+  // Mantém o IPVA sincronizado com o valor FIPE quando em Dezembro/Janeiro (se usuário não digitou valor manual próprio)
+  useEffect(() => {
+    if (!isCarModalOpen || !ipvaSeason.visible || ipvaManualEdited) return;
+    const fipeVal = carProfile.fipeValue || 0;
+    if (fipeVal > 0) {
+      const calc = calculateIpvaFromFipe(fipeVal, activeIpvaRule.aliquotaPct);
+      setIpvaInputStr(formatMoneyValue(calc));
+      if (carProfile.ipvaValue !== calc || carProfile.ipvaYear !== ipvaSeason.targetYear) {
+        setCarProfile(prev => ({ ...prev, ipvaValue: calc, ipvaYear: ipvaSeason.targetYear }));
+      }
+    }
+  }, [carProfile.fipeValue, activeIpvaRule.aliquotaPct, ipvaSeason.visible, ipvaSeason.targetYear, ipvaManualEdited, isCarModalOpen]);
   const [isHelpModalOpen, setIsHelpModalOpen] = useState(false);
   const [helpActiveTab, setHelpActiveTab] = useState<'geral' | 'guia' | 'energia' | 'diaria' | 'kpis' | 'ia' | 'faq'>('geral');
   const [helpSearchQuery, setHelpSearchQuery] = useState('');
@@ -10544,6 +10663,169 @@ export default function App() {
                       );
                     })()}
 
+                    {/* Campo Sazonal de IPVA (Visível apenas em Dezembro e Janeiro) */}
+                    {ipvaSeason.visible && (() => {
+                      const ipvaNum = ipvaInputStr ? parseNum(ipvaInputStr) : (carProfile.ipvaYear === ipvaSeason.targetYear ? (carProfile.ipvaValue || 0) : 0);
+                      const cashDiscountPct = activeIpvaRule.cashDiscountPct || 0;
+                      const maxInstallments = Math.max(1, activeIpvaRule.maxInstallmentsNoInterest || 1);
+                      const cashValue = ipvaNum > 0
+                        ? Math.round(ipvaNum * (1 - cashDiscountPct / 100) * 100) / 100
+                        : 0;
+                      const installmentValue = ipvaNum > 0
+                        ? Math.round((ipvaNum / maxInstallments) * 100) / 100
+                        : 0;
+
+                      return (
+                        <div className="pt-3 border-t border-zinc-800/80 space-y-3">
+                          {/* Valor do IPVA do ano seguinte */}
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2 px-0.5">
+                              <label className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
+                                VALOR DO IPVA {ipvaSeason.targetYear} (R$)
+                              </label>
+                              {ipvaManualEdited && (carProfile.fipeValue || 0) > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const recalc = calculateIpvaFromFipe(carProfile.fipeValue || 0, activeIpvaRule.aliquotaPct);
+                                    setIpvaManualEdited(false);
+                                    setIpvaInputStr(formatMoneyValue(recalc));
+                                    setCarProfile(prev => ({ ...prev, ipvaValue: recalc, ipvaYear: ipvaSeason.targetYear }));
+                                  }}
+                                  className="text-[10px] text-sky-400 hover:text-sky-300 font-bold cursor-pointer"
+                                >
+                                  ↺ Recalcular pela FIPE ({String(activeIpvaRule.aliquotaPct).replace('.', ',')}%)
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              placeholder="0,00"
+                              value={ipvaInputStr}
+                              onChange={(e) => {
+                                setIpvaManualEdited(true);
+                                handleCurrencyChange(e.target.value, (val) => {
+                                  setIpvaInputStr(val);
+                                  setCarProfile(prev => ({
+                                    ...prev,
+                                    ipvaValue: parseNum(val),
+                                    ipvaYear: ipvaSeason.targetYear
+                                  }));
+                                });
+                              }}
+                              className="w-full bg-[#0b101b] border border-sky-500/25 focus:border-sky-400 rounded-xl px-3.5 py-2.5 text-base font-mono font-bold text-sky-300 outline-none transition-colors"
+                            />
+                          </div>
+
+                          {/* Estado (UF) + Botão Buscar Formas */}
+                          <div className="space-y-1.5">
+                            <label className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 block px-0.5">
+                              ESTADO (UF) P/ PAGAMENTO IPVA
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <select
+                                value={activeIpvaUf}
+                                onChange={(e) => handleChangeIpvaUf(e.target.value)}
+                                className="flex-1 bg-[#141822] border border-zinc-750 focus:border-sky-400 rounded-xl px-3.5 py-2.5 text-sm font-bold text-zinc-100 outline-none cursor-pointer"
+                              >
+                                {BRAZILIAN_STATES_IPVA.map((st) => (
+                                  <option key={st.uf} value={st.uf} className="bg-[#141822] text-zinc-100">
+                                    {st.uf} - {st.name}
+                                  </option>
+                                ))}
+                              </select>
+
+                              <button
+                                type="button"
+                                onClick={handleSearchIpvaPaymentForms}
+                                disabled={isFetchingIpva}
+                                className="px-3.5 py-2.5 rounded-xl bg-[#133b5c] hover:bg-[#194c75] disabled:opacity-60 border border-sky-500/40 text-sky-200 font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer shrink-0 shadow-md shadow-sky-950/30"
+                                title="Buscar condições oficiais da SEFAZ para pagamento à vista e parcelado sem juros"
+                              >
+                                {isFetchingIpva ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Search className="w-3.5 h-3.5" />
+                                )}
+                                <span>{isFetchingIpva ? 'Buscando...' : 'Buscar Formas'}</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {ipvaErrorMsg && (
+                            <div className="p-2.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-rose-300 text-[11px] font-semibold flex items-center justify-between gap-2">
+                              <span>{ipvaErrorMsg}</span>
+                              <button
+                                type="button"
+                                onClick={() => setIpvaErrorMsg(null)}
+                                className="text-zinc-400 hover:text-zinc-200 px-1 cursor-pointer"
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          )}
+
+                          {/* Quadro de Formas de Pagamento do IPVA */}
+                          <div className="bg-[#10141f] border border-zinc-800/90 rounded-xl p-3.5 space-y-2">
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className="text-zinc-400 font-medium">IPVA {ipvaSeason.targetYear}:</span>
+                              <span className="text-sm font-mono font-black text-zinc-100">
+                                {formatBRL(ipvaNum)}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className="text-emerald-400 font-bold">
+                                {cashDiscountPct > 0
+                                  ? `À vista (${cashDiscountPct}% desc. ${activeIpvaUf}):`
+                                  : `À vista (sem desc. ${activeIpvaUf}):`}
+                              </span>
+                              <span className="text-sm font-mono font-black text-emerald-400">
+                                {formatBRL(cashValue)}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className="text-sky-400 font-bold">
+                                {maxInstallments > 1
+                                  ? `Parcelado sem juros (até ${maxInstallments}x):`
+                                  : 'Parcelamento:'}
+                              </span>
+                              <span className="text-sm font-mono font-black text-zinc-100">
+                                {maxInstallments > 1
+                                  ? `${maxInstallments}x de ${formatBRL(installmentValue)}`
+                                  : `1x de ${formatBRL(ipvaNum)}`}
+                              </span>
+                            </div>
+
+                            <div className="pt-2 border-t border-zinc-800/80 space-y-1.5">
+                              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                                {activeIpvaRule.summaryNote}
+                              </p>
+
+                              {activeIpvaRule.sources && activeIpvaRule.sources.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                  {activeIpvaRule.sources.map((src, idx) => (
+                                    <a
+                                      key={idx}
+                                      href={src.uri}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 text-[10px] text-sky-400 hover:text-sky-300 underline"
+                                    >
+                                      <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                                      <span className="truncate max-w-[180px]">{src.title}</span>
+                                    </a>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     {/* Status / Mensagem da FIPE */}
                     {fipeStatusMessage && (
                       <div className={`p-2 rounded-xl text-xs font-semibold flex items-center justify-between gap-2 transition-all ${
@@ -10584,6 +10866,23 @@ export default function App() {
                         </div>
                       </div>
                     )}
+
+                    {/* Rodapé Mês de Referência */}
+                    {(() => {
+                      const activeRef = fipeReferences.find(r => r.id === selectedFipeRefId) || fipeReferences[0];
+                      const refLabel = fipeDetails?.refMonth
+                        ? fipeDetails.refMonth
+                        : activeRef
+                        ? activeRef.label.replace(' (Atual)', '').replace('/', ' de ').toLowerCase()
+                        : '';
+                      if (!refLabel) return null;
+                      return (
+                        <div className="flex items-center gap-2 pt-1 text-xs font-mono text-sky-400/90">
+                          <CalendarIcon className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                          <span>Mês de Referência: {refLabel}</span>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>
