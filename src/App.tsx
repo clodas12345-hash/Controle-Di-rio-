@@ -133,7 +133,9 @@ interface DailyLog {
   valorKwh: number; // R$/kWh
   capacidadeBateria: number; // kWh
   kmRodado: number;
-  custoEnergia: number; // R$
+  custoEnergia: number; // R$ (Total do dia: Casa + Recarga na rua)
+  recargaRua?: number; // R$ (Total gasto em recargas externas no dia)
+  recargasRua?: { id: string; value: number }[];
   diariaCarro: number; // R$
   
   // Accordion details
@@ -637,7 +639,13 @@ export const generateLogNotificationDetails = (log: DailyLog): { title: string; 
   if (anjo > 0) lines.push(`  • Outras Fontes: ${fmt(anjo)}`);
 
   if (log.custoEnergia > 0) {
-    lines.push(`⚡ Energia/Combustível: ${fmt(log.custoEnergia)}`);
+    const recRua = log.recargaRua || 0;
+    const casaVal = Math.max(0, log.custoEnergia - recRua);
+    lines.push(
+      recRua > 0
+        ? `⚡ Energia/Combustível: ${fmt(log.custoEnergia)} (Casa: ${fmt(casaVal)} + Rua: ${fmt(recRua)})`
+        : `⚡ Energia/Combustível: ${fmt(log.custoEnergia)}`
+    );
   }
 
   const foodItems: string[] = [];
@@ -813,6 +821,12 @@ const sanitizeDailyLog = (l: DailyLog): DailyLog => {
     capacidadeBateria: sanitizeNum(l.capacidadeBateria),
     kmRodado: sanitizeNum(l.kmRodado),
     custoEnergia: sanitizeNum(l.custoEnergia),
+    recargaRua: sanitizeNum(l.recargaRua),
+    recargasRua: Array.isArray(l.recargasRua)
+      ? l.recargasRua
+          .map((item, idx) => ({ id: item?.id || `rec-${idx}`, value: sanitizeNum(item?.value) }))
+          .filter(item => item.value > 0)
+      : undefined,
     diariaCarro: sanitizeNum(l.diariaCarro),
     carExpenses: {
       wash: sanitizeNum(l.carExpenses?.wash),
@@ -1566,6 +1580,9 @@ export default function App() {
   const [capacidadeBateria, setCapacidadeBateria] = useState('');
   const [kmRodado, setKmRodado] = useState('');
   const [custoEnergia, setCustoEnergia] = useState('');
+  const [streetCharges, setStreetCharges] = useState<{ id: string; value: string }[]>([]);
+  const lastAddedChargeRef = useRef<HTMLInputElement | null>(null);
+  const shouldFocusLastChargeRef = useRef(false);
 
   const [diariaCarro, setDiariaCarro] = useState('0');
 
@@ -3681,47 +3698,75 @@ export default function App() {
     setTimeout(() => setSweepNotification(null), 8000);
   };
 
-  // Handle auto-calculation of Energy Cost
+  // Helper to compute home energy cost (leaving home every day at 100% battery)
+  const computeHomeEnergyCost = (
+    sobrouStr: string,
+    kmStr: string,
+    capNum: number,
+    valKwhNum: number,
+    preferredField: 'bateria' | 'km'
+  ): { cost: number | null; source: 'bateria' | 'km' | 'none' } => {
+    const sobrouClean = String(sobrouStr || '').trim();
+    const kmClean = String(kmStr || '').trim();
+    const sobrouNum = sobrouClean === '' ? NaN : parseFloat(sobrouClean.replace(',', '.'));
+    const kmNum = kmClean === '' ? NaN : parseFloat(kmClean.replace(',', '.'));
+
+    const calcByBattery = (): { cost: number; source: 'bateria' } | null => {
+      if (!isNaN(sobrouNum) && sobrouNum >= 0 && sobrouNum <= 100 && !isNaN(capNum) && !isNaN(valKwhNum) && capNum > 0) {
+        const consumedPercent = Math.max(0, 100 - sobrouNum);
+        const energyConsumed = (consumedPercent / 100) * capNum;
+        return { cost: Math.round(energyConsumed * valKwhNum * 100) / 100, source: 'bateria' };
+      }
+      return null;
+    };
+
+    const calcByKm = (): { cost: number; source: 'km' } | null => {
+      if (!isNaN(kmNum) && kmNum > 0 && !isNaN(capNum) && !isNaN(valKwhNum) && capNum > 0) {
+        const estimatedAutonomy = carProfile.estimatedAutonomyKm || (carProfile.vehicleType === 'eletrico' ? 300 : 500);
+        const consumedPercent = Math.min(100, (kmNum / estimatedAutonomy) * 100);
+        const energyConsumed = (consumedPercent / 100) * capNum;
+        return { cost: Math.round(energyConsumed * valKwhNum * 100) / 100, source: 'km' };
+      }
+      return null;
+    };
+
+    const picked = preferredField === 'km'
+      ? (calcByKm() || calcByBattery())
+      : (calcByBattery() || calcByKm());
+
+    return picked || { cost: null, source: 'none' };
+  };
+
+  const totalStreetCharge = useMemo(() => {
+    const sum = streetCharges.reduce((acc, item) => acc + parseNum(item.value), 0);
+    return Math.round(sum * 100) / 100;
+  }, [streetCharges]);
+
   useEffect(() => {
-    const sobrouNum = parseFloat(String(sobrouBateria).replace(',', '.'));
+    if (shouldFocusLastChargeRef.current && lastAddedChargeRef.current) {
+      lastAddedChargeRef.current.focus();
+      shouldFocusLastChargeRef.current = false;
+    }
+  }, [streetCharges.length]);
+
+  // Handle auto-calculation of Energy Cost (Home 100% -> Sobrou% + Street Recharges)
+  useEffect(() => {
     const capNum = parseFloat(String(capacidadeBateria).replace(',', '.')) || parseFloat(String(carProfile.batteryCapacityKwh)) || (carProfile.vehicleType === 'eletrico' ? 53.6 : 50);
     const valKwhNum = parseFloat(String(valorKwh).replace(',', '.')) || parseFloat(String(carProfile.kwhCostRate)) || (carProfile.vehicleType === 'eletrico' ? 1.05 : 5.80);
-    const kmNum = parseFloat(String(kmRodado).replace(',', '.'));
 
     if (!isEnergyCostOverridden) {
-      const calcByBattery = () => {
-        if (!isNaN(sobrouNum) && sobrouNum >= 0 && sobrouNum <= 100 && !isNaN(capNum) && !isNaN(valKwhNum) && capNum > 0) {
-          const consumedPercent = Math.max(0, 100 - sobrouNum);
-          const energyConsumed = (consumedPercent / 100) * capNum;
-          return (energyConsumed * valKwhNum).toFixed(2);
-        }
-        return null;
-      };
+      const { cost: homeCost } = computeHomeEnergyCost(sobrouBateria, kmRodado, capNum, valKwhNum, lastEditedEnergyField);
+      const streetVal = totalStreetCharge;
+      const hasAnyInput = sobrouBateria !== '' || kmRodado !== '' || streetVal > 0;
 
-      const calcByKm = () => {
-        if (!isNaN(kmNum) && kmNum > 0 && !isNaN(capNum) && !isNaN(valKwhNum) && capNum > 0) {
-          const estimatedAutonomy = carProfile.estimatedAutonomyKm || (carProfile.vehicleType === 'eletrico' ? 300 : 500);
-          const consumedPercent = Math.min(100, (kmNum / estimatedAutonomy) * 100);
-          const energyConsumed = (consumedPercent / 100) * capNum;
-          return (energyConsumed * valKwhNum).toFixed(2);
-        }
-        return null;
-      };
-
-      let newCost = null;
-      if (lastEditedEnergyField === 'km') {
-        newCost = calcByKm() || calcByBattery();
+      if (hasAnyInput) {
+        const total = Math.round(((homeCost || 0) + streetVal) * 100) / 100;
+        setCustoEnergia(total > 0 ? formatMoneyValue(total) : '');
       } else {
-        newCost = calcByBattery() || calcByKm();
-      }
-
-      if (newCost !== null && (sobrouBateria !== '' || kmRodado !== '')) {
-        setCustoEnergia(newCost);
-      } else if (!isEnergyCostOverridden) {
         setCustoEnergia('');
       }
     }
-  }, [sobrouBateria, capacidadeBateria, valorKwh, kmRodado, isEnergyCostOverridden, carProfile, lastEditedEnergyField]);
+  }, [sobrouBateria, capacidadeBateria, valorKwh, kmRodado, totalStreetCharge, isEnergyCostOverridden, carProfile, lastEditedEnergyField]);
 
   // Form drop down sync helper when date changes
   const handleDateChange = (newDateStr: string) => {
@@ -3754,9 +3799,26 @@ export default function App() {
       setCapacidadeBateria(existing.capacidadeBateria > 0 ? String(existing.capacidadeBateria).replace('.', ',') : defaultCap);
       setKmRodado(existing.kmRodado && existing.kmRodado > 0 ? String(existing.kmRodado).replace('.', ',') : '');
       setCustoEnergia(existing.custoEnergia && existing.custoEnergia > 0 ? formatMoneyValue(existing.custoEnergia) : '');
-      
-      // If there is a saved energy cost, lock it so the auto-calc useEffect doesn't overwrite it
-      setIsEnergyCostOverridden(existing.custoEnergia > 0);
+
+      // Load street recharges (prefer new recargasRua/recargaRua; seamlessly migrate legacy carExpenses.publicCharging without double-counting)
+      const hasLegacyPublicCharge = (!existing.recargasRua || existing.recargasRua.length === 0)
+        && !(existing.recargaRua && existing.recargaRua > 0)
+        && Boolean(existing.carExpenses?.publicCharging && existing.carExpenses.publicCharging > 0);
+
+      if (existing.recargasRua && existing.recargasRua.length > 0) {
+        setStreetCharges(existing.recargasRua.map(r => ({ id: r.id, value: formatMoneyValue(r.value) })));
+        setIsEnergyCostOverridden(false);
+      } else if (existing.recargaRua && existing.recargaRua > 0) {
+        setStreetCharges([{ id: 'recarga-1', value: formatMoneyValue(existing.recargaRua) }]);
+        setIsEnergyCostOverridden(false);
+      } else if (hasLegacyPublicCharge) {
+        setStreetCharges([{ id: 'recarga-legacy', value: formatMoneyValue(existing.carExpenses.publicCharging) }]);
+        setIsEnergyCostOverridden(false);
+      } else {
+        setStreetCharges([]);
+        // If there is a saved energy cost, lock it so the auto-calc useEffect doesn't overwrite it
+        setIsEnergyCostOverridden(existing.custoEnergia > 0);
+      }
       
       // If we have custom days for this month, use them to decide daily rate
       let resolvedDailyRate = dailyRate;
@@ -3773,7 +3835,7 @@ export default function App() {
       setToll(existing.carExpenses?.toll && existing.carExpenses.toll > 0 ? formatMoneyValue(existing.carExpenses.toll) : '');
       setMaintenance(existing.carExpenses?.maintenance && existing.carExpenses.maintenance > 0 ? formatMoneyValue(existing.carExpenses.maintenance) : '');
       setParking(existing.carExpenses?.parking && existing.carExpenses.parking > 0 ? formatMoneyValue(existing.carExpenses.parking) : '');
-      setPublicCharging(existing.carExpenses?.publicCharging && existing.carExpenses.publicCharging > 0 ? formatMoneyValue(existing.carExpenses.publicCharging) : '');
+      setPublicCharging(hasLegacyPublicCharge ? '' : (existing.carExpenses?.publicCharging && existing.carExpenses.publicCharging > 0 ? formatMoneyValue(existing.carExpenses.publicCharging) : ''));
       setCarOther(existing.carExpenses?.other && existing.carExpenses.other > 0 ? formatMoneyValue(existing.carExpenses.other) : '');
 
       setLunch(existing.foodExpenses?.lunch && existing.foodExpenses.lunch > 0 ? formatMoneyValue(existing.foodExpenses.lunch) : '');
@@ -3816,6 +3878,7 @@ export default function App() {
       setKmRodado('');
       setDiariaCarro(resolvedDailyRate > 0 ? formatMoneyValue(resolvedDailyRate) : '');
       setCustoEnergia('');
+      setStreetCharges([]);
       
       setWash('');
       setToll('');
@@ -3872,21 +3935,27 @@ export default function App() {
       }
     }
 
-    const capNum = parseFloat(defaultCap);
-    const valKwhNum = parseFloat(defaultValKwh);
+    const capNum = parseFloat(defaultCap.replace(',', '.'));
+    const valKwhNum = parseFloat(defaultValKwh.replace(',', '.'));
     const sobrouNum = parseFloat(String(sobrouBateria).replace(',', '.'));
     const kmNum = parseFloat(String(kmRodado).replace(',', '.'));
+    const streetSum = streetCharges.reduce((acc, item) => acc + parseNum(item.value), 0);
 
     if (!isNaN(sobrouNum) && sobrouNum >= 0 && sobrouNum <= 100 && capNum > 0) {
       const consumedPercent = Math.max(0, 100 - sobrouNum);
       const energyConsumed = (consumedPercent / 100) * capNum;
-      setCustoEnergia((energyConsumed * valKwhNum).toFixed(2));
+      const total = Math.round(((energyConsumed * valKwhNum) + streetSum) * 100) / 100;
+      setCustoEnergia(total > 0 ? formatMoneyValue(total) : '');
       setIsEnergyCostOverridden(false);
     } else if (!isNaN(kmNum) && kmNum > 0 && capNum > 0) {
       const estimatedAutonomy = carProfile.estimatedAutonomyKm || (carProfile.vehicleType === 'eletrico' ? 300 : 500);
       const consumedPercent = Math.min(100, (kmNum / estimatedAutonomy) * 100);
       const energyConsumed = (consumedPercent / 100) * capNum;
-      setCustoEnergia((energyConsumed * valKwhNum).toFixed(2));
+      const total = Math.round(((energyConsumed * valKwhNum) + streetSum) * 100) / 100;
+      setCustoEnergia(total > 0 ? formatMoneyValue(total) : '');
+      setIsEnergyCostOverridden(false);
+    } else if (streetSum > 0) {
+      setCustoEnergia(formatMoneyValue(streetSum));
       setIsEnergyCostOverridden(false);
     }
   };
@@ -4103,12 +4172,29 @@ export default function App() {
     const parsedValKwh = parseNum(valorKwh) || parseFloat(String(carProfile.kwhCostRate)) || 1.05;
     const parsedCap = parseNum(capacidadeBateria) || parseFloat(String(carProfile.batteryCapacityKwh)) || 53.6;
 
-    // Recalculate energy cost if customKm was applied or if not overridden and zero
-    if (parsedKm > 0 && (!isEnergyCostOverridden || customKm !== undefined) && (finalCustoEnergia <= 0 || customKm !== undefined)) {
+    const cleanStreetCharges = streetCharges
+      .map((r) => ({ id: r.id, value: parseNum(r.value) }))
+      .filter((r) => r.value > 0);
+    const finalRecargaRua = Math.round(cleanStreetCharges.reduce((acc, r) => acc + r.value, 0) * 100) / 100;
+
+    // Recalculate energy cost (Home 100% -> Sobrou% + Street Recharges) if not manually overridden or customKm applied
+    if (!isEnergyCostOverridden || customKm !== undefined) {
+      const { cost: homeCost } = computeHomeEnergyCost(
+        sobrouBateria,
+        customKm !== undefined ? String(customKm) : kmRodado,
+        parsedCap,
+        parsedValKwh,
+        lastEditedEnergyField
+      );
+      if (homeCost !== null || finalRecargaRua > 0) {
+        finalCustoEnergia = Math.round(((homeCost || 0) + finalRecargaRua) * 100) / 100;
+        setCustoEnergia(finalCustoEnergia > 0 ? formatMoneyValue(finalCustoEnergia) : '');
+      }
+    } else if (parsedKm > 0 && finalCustoEnergia <= 0) {
       const consumedPercent = (parsedSobrou !== null && parsedSobrou >= 0 && parsedSobrou <= 100) ? (100 - parsedSobrou) : Math.min(95, (parsedKm / (carProfile.estimatedAutonomyKm || 300)) * 100);
       const energyConsumed = (consumedPercent / 100) * parsedCap;
-      finalCustoEnergia = parseFloat((energyConsumed * parsedValKwh).toFixed(2));
-      setCustoEnergia(formatMoneyValue(finalCustoEnergia));
+      finalCustoEnergia = Math.round(((energyConsumed * parsedValKwh) + finalRecargaRua) * 100) / 100;
+      setCustoEnergia(finalCustoEnergia > 0 ? formatMoneyValue(finalCustoEnergia) : '');
     }
 
     const resolvedIsDayOff = parsedKm > 0 ? false : isDayOff;
@@ -4122,13 +4208,16 @@ export default function App() {
       capacidadeBateria: parsedCap,
       kmRodado: parsedKm,
       custoEnergia: finalCustoEnergia,
+      recargaRua: finalRecargaRua,
+      recargasRua: cleanStreetCharges,
       diariaCarro: resolvedIsDayOff ? 0 : parseNum(diariaCarro),
       carExpenses: {
         wash: parseNum(wash),
         toll: parseNum(toll),
         maintenance: parseNum(maintenance),
         parking: parseNum(parking),
-        publicCharging: parseNum(publicCharging),
+        // Street recharges are already summed inside custoEnergia to prevent double-counting
+        publicCharging: 0,
         other: parseNum(carOther),
       },
       foodExpenses: {
@@ -5411,8 +5500,20 @@ export default function App() {
                         <td className="py-3 px-3 text-right font-mono text-zinc-300">
                           {log.sobrouBateria !== null && log.sobrouBateria !== undefined && log.sobrouBateria >= 0 ? `${log.sobrouBateria}%` : '-'}
                         </td>
-                        <td className="py-3 px-3 text-right font-mono text-amber-500/90">
-                          {formatBRL(log.custoEnergia)}
+                        <td
+                          className="py-3 px-3 text-right font-mono text-amber-500/90"
+                          title={
+                            (log.recargaRua || 0) > 0
+                              ? `Casa (100% → ${log.sobrouBateria ?? '-'}%): ${formatBRL(Math.max(0, (log.custoEnergia || 0) - (log.recargaRua || 0)))} | Recarga na rua: ${formatBRL(log.recargaRua || 0)}`
+                              : undefined
+                          }
+                        >
+                          <div>{formatBRL(log.custoEnergia)}</div>
+                          {(log.recargaRua || 0) > 0 && (
+                            <div className="text-[9px] text-emerald-400/90 font-semibold leading-tight">
+                              +{formatBRL(log.recargaRua || 0)} rua
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-3 text-right font-mono text-zinc-400">
                           {formatBRL(log.diariaCarro)}
@@ -7060,7 +7161,7 @@ export default function App() {
                 if (subKey === 'aspiracao') return c.parking || 0;
                 if (subKey === 'pedagio') return c.toll || 0;
                 if (subKey === 'lavajato') return c.wash || 0;
-                if (subKey === 'recarga') return c.publicCharging || 0;
+                if (subKey === 'recarga') return (c.publicCharging || 0) + (l.recargaRua || 0);
                 if (subKey === 'manutencao') return c.maintenance || 0;
                 if (subKey === 'outros') return c.other || 0;
                 return (c.wash || 0) + (c.toll || 0) + (c.maintenance || 0) + (c.parking || 0) + (c.publicCharging || 0) + (c.other || 0);
@@ -8492,6 +8593,7 @@ export default function App() {
                             val = parts[0] + ',' + parts.slice(1).join('');
                           }
                           setValorKwh(val);
+                          setIsEnergyCostOverridden(false);
                         }}
                         className={`w-full bg-[#0d0d0f] border rounded-xl text-sm py-3 px-4 font-mono focus:outline-none focus:ring-1 transition-all ${
                           Math.abs((parseFloat(String(valorKwh).replace(',', '.')) || 0) - (carProfile.kwhCostRate || (carProfile.vehicleType === 'eletrico' ? 1.05 : 5.50))) > 0.01
@@ -8531,12 +8633,12 @@ export default function App() {
                   
                   <div className="h-px bg-zinc-800/50 w-full my-1"></div>
 
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <label className="text-[11px] text-zinc-500 block font-bold uppercase tracking-wider">KM Rodado</label>
+                  <div className="grid grid-cols-[1fr_1fr_auto] gap-2.5 items-end">
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex items-center justify-between gap-1">
+                        <label className="text-[10px] sm:text-[11px] text-zinc-500 block font-bold uppercase tracking-wider truncate">KM Rodado</label>
                         {parseInt(String(kmRodado), 10) > 0 && (!sobrouBateria || String(sobrouBateria).trim() === '') && (
-                          <span className="text-[9px] text-emerald-400 font-medium">Bateria auto-estimada</span>
+                          <span className="hidden sm:inline text-[9px] text-emerald-400 font-medium whitespace-nowrap">Auto-estimada</span>
                         )}
                       </div>
                       <input
@@ -8563,12 +8665,14 @@ export default function App() {
                           }
                         }}
                         onKeyDown={(e) => handleModalInputNext(e, nRidesInputRef)}
-                        className="w-full bg-[#0d0d0f] border border-zinc-800/50 rounded-xl text-sm py-3 px-4 font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-1 focus:ring-emerald-500/30 transition-all"
+                        className="w-full bg-[#0d0d0f] border border-zinc-800/50 rounded-xl text-sm py-3 px-3.5 font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-1 focus:ring-emerald-500/30 transition-all"
                       />
                     </div>
 
-                    <div className="space-y-1.5">
-                      <label className="text-[11px] text-zinc-500 block font-bold uppercase tracking-wider">{carProfile.vehicleType === 'eletrico' ? 'Custo Energia (R$)' : 'Custo Abastec. (R$)'}</label>
+                    <div className="space-y-1.5 min-w-0">
+                      <label className="text-[10px] sm:text-[11px] text-zinc-500 block font-bold uppercase tracking-wider truncate">
+                        {carProfile.vehicleType === 'eletrico' ? 'Custo Energia (R$)' : 'Custo Abastec. (R$)'}
+                      </label>
                       <input
                         tabIndex={22}
                         type="text"
@@ -8579,10 +8683,111 @@ export default function App() {
                           setCustoEnergia(val);
                           setIsEnergyCostOverridden(true);
                         })}
-                        className="w-full bg-[#0d0d0f] border border-zinc-800/50 rounded-xl text-sm py-3 px-4 font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-1 focus:ring-emerald-500/30 transition-all"
+                        className="w-full bg-[#0d0d0f] border border-zinc-800/50 rounded-xl text-sm py-3 px-3.5 font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-1 focus:ring-emerald-500/30 transition-all"
                       />
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        shouldFocusLastChargeRef.current = true;
+                        setIsEnergyCostOverridden(false);
+                        setStreetCharges(prev => [
+                          ...prev,
+                          { id: `rec-${Date.now()}-${prev.length + 1}`, value: '' }
+                        ]);
+                      }}
+                      className="h-[46px] px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 active:scale-[0.98] border border-amber-500/40 text-amber-300 font-bold text-xs flex items-center gap-1 whitespace-nowrap transition-all cursor-pointer shrink-0"
+                      title="Adicionar recarga feita na rua (somada ao custo de casa saindo com 100%)"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Recarga</span>
+                    </button>
                   </div>
+
+                  {/* Recargas na rua + Resumo do gasto de energia no dia (Casa 100% → Sobrou% + Rua) */}
+                  {streetCharges.length > 0 && (() => {
+                    const capNum = parseFloat(String(capacidadeBateria).replace(',', '.')) || parseFloat(String(carProfile.batteryCapacityKwh)) || (carProfile.vehicleType === 'eletrico' ? 53.6 : 50);
+                    const valKwhNum = parseFloat(String(valorKwh).replace(',', '.')) || parseFloat(String(carProfile.kwhCostRate)) || (carProfile.vehicleType === 'eletrico' ? 1.05 : 5.80);
+                    const { cost: homeCostRaw, source: homeSource } = computeHomeEnergyCost(sobrouBateria, kmRodado, capNum, valKwhNum, lastEditedEnergyField);
+                    const homeCost = homeCostRaw || 0;
+                    const totalDayEnergy = isEnergyCostOverridden
+                      ? parseNum(custoEnergia)
+                      : Math.round((homeCost + totalStreetCharge) * 100) / 100;
+
+                    const homeLabel = homeSource === 'bateria'
+                      ? `Casa (100% → ${sobrouBateria}%)`
+                      : homeSource === 'km'
+                      ? 'Casa (estimada por KM)'
+                      : 'Casa (saída 100%)';
+
+                    return (
+                      <div className="mt-2 pt-3 border-t border-zinc-800/60 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+                            <Zap className="w-3 h-3" />
+                            Recargas na Rua ({streetCharges.length})
+                          </span>
+                          <span className="text-[10px] text-zinc-500">
+                            Saída de casa: 100%
+                          </span>
+                        </div>
+
+                        <div className="space-y-2">
+                          {streetCharges.map((charge, idx) => (
+                            <div key={charge.id} className="flex items-center gap-2">
+                              <span className="text-[11px] font-mono text-zinc-400 w-20 shrink-0">
+                                Recarga {idx + 1}
+                              </span>
+                              <div className="relative flex-1">
+                                <input
+                                  ref={idx === streetCharges.length - 1 ? lastAddedChargeRef : undefined}
+                                  type="text"
+                                  inputMode="numeric"
+                                  placeholder="0,00"
+                                  value={charge.value}
+                                  onChange={(e) => handleCurrencyChange(e.target.value, (val) => {
+                                    setIsEnergyCostOverridden(false);
+                                    setStreetCharges(prev => prev.map(item =>
+                                      item.id === charge.id ? { ...item, value: val } : item
+                                    ));
+                                  })}
+                                  className="w-full bg-[#0d0d0f] border border-amber-500/30 focus:border-amber-400 rounded-xl text-sm py-2 px-3 pr-9 font-mono text-amber-200 placeholder:text-zinc-600 focus:outline-none focus:ring-1 focus:ring-amber-500/30 transition-all"
+                                />
+                                <span className="absolute right-3 top-2.5 text-[10px] font-mono font-bold text-zinc-500">R$</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsEnergyCostOverridden(false);
+                                  setStreetCharges(prev => prev.filter(item => item.id !== charge.id));
+                                }}
+                                className="p-2 rounded-xl text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 border border-transparent hover:border-rose-500/20 transition-colors cursor-pointer shrink-0"
+                                title="Remover recarga"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="bg-[#0d0d0f]/90 border border-emerald-500/20 rounded-xl p-2.5 space-y-1 text-[11px] font-mono">
+                          <div className="flex items-center justify-between gap-2 text-zinc-400">
+                            <span className="font-sans">{homeLabel}</span>
+                            <span>{formatBRL(homeCost)}</span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-amber-300">
+                            <span className="font-sans">Recarga na rua</span>
+                            <span>+ {formatBRL(totalStreetCharge)}</span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-zinc-800/80 font-bold text-emerald-400">
+                            <span className="font-sans">Total gasto de energia no dia</span>
+                            <span>{formatBRL(totalDayEnergy)}</span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                   
                 </div>
 

@@ -32,7 +32,9 @@ export interface DailyLog {
   valorKwh: number; // R$/kWh
   capacidadeBateria: number; // kWh
   kmRodado: number;
-  custoEnergia: number; // R$
+  custoEnergia: number; // R$ (Total do dia: Casa + Recarga na rua)
+  recargaRua?: number; // R$ (Total gasto em recargas externas no dia)
+  recargasRua?: { id: string; value: number }[];
   diariaCarro: number; // R$
   
   // Accordion details
