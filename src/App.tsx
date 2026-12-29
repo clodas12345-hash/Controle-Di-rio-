@@ -204,6 +204,14 @@ interface CarProfile {
   tireRotationAlertKm?: number;
   tires?: TireSlotsMap;
   tireRotationHistory?: Array<{ date: string; km: number; pattern: string }>;
+  lightReplacementHistory?: Array<{
+    id: string;
+    date: string;
+    km: number;
+    position: string;
+    bulbSpec?: string;
+    cost?: number;
+  }>;
   notes: string;
 }
 
@@ -978,6 +986,17 @@ export default function App() {
     affectedLabel?: string;
   } | null>(null);
   const [maintenanceTab, setMaintenanceTab] = useState<'revisao' | 'pneu'>('revisao');
+  const [lightDate, setLightDate] = useState<string>(() => {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  });
+  const [lightKm, setLightKm] = useState<string>('');
+  const [lightPosition, setLightPosition] = useState<string>('');
+  const [lightBulbSpec, setLightBulbSpec] = useState<string>('');
+  const [lightCost, setLightCost] = useState<string>('');
   const [notificationPermission, setNotificationPermission] = useState<'granted' | 'denied' | 'prompt'>('prompt');
   const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() => {
     try {
@@ -1043,6 +1062,7 @@ export default function App() {
             tireRotationAlertKm: parsed.tireRotationAlertKm ?? 1000,
             tires: parsed.tires ?? undefined,
             tireRotationHistory: Array.isArray(parsed.tireRotationHistory) ? parsed.tireRotationHistory : undefined,
+            lightReplacementHistory: Array.isArray(parsed.lightReplacementHistory) ? parsed.lightReplacementHistory : undefined,
             notes: parsed.notes ?? ''
           };
         }
@@ -11441,6 +11461,209 @@ export default function App() {
                           className="w-full bg-zinc-900 border border-zinc-800 focus:border-blue-500 rounded-xl px-3.5 py-2 text-xs text-zinc-100 outline-none transition-colors"
                         />
                       </div>
+                    </div>
+
+                    {/* Troca de Luzes / Lâmpadas */}
+                    <div className="bg-[#0e1117] border border-amber-500/20 rounded-xl p-3.5 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h4 className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                            <Lightbulb className="w-3.5 h-3.5 text-amber-400" />
+                            Troca de Luzes / Lâmpadas
+                          </h4>
+                          <span className="text-[10px] text-zinc-500">Todos os campos são opcionais</span>
+                        </div>
+                        {carProfile.lightReplacementHistory && carProfile.lightReplacementHistory.length > 0 ? (
+                          <span className="text-[10px] font-medium text-zinc-400">
+                            Última: <span className="text-amber-300 font-semibold">{carProfile.lightReplacementHistory[0].position || 'Troca de luz'}</span>
+                            {carProfile.lightReplacementHistory[0].date ? ` • ${carProfile.lightReplacementHistory[0].date.split('-').reverse().join('/')}` : ''}
+                            {carProfile.lightReplacementHistory[0].km > 0 ? ` • ${Math.round(carProfile.lightReplacementHistory[0].km).toLocaleString('pt-BR')} km` : ''}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-zinc-500">Nenhuma troca registrada</span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                        <div className="sm:col-span-5">
+                          <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                            Luz / Posição
+                          </label>
+                          <input
+                            type="text"
+                            list="light-position-suggestions"
+                            value={lightPosition}
+                            onChange={(e) => setLightPosition(e.target.value)}
+                            placeholder="Ex: Farol baixo esq., freio..."
+                            className="w-full bg-zinc-900 border border-zinc-800 focus:border-amber-500 rounded-lg px-3 py-1.5 text-xs text-zinc-100 outline-none transition-colors"
+                          />
+                          <datalist id="light-position-suggestions">
+                            <option value="Farol Baixo (Esquerdo)" />
+                            <option value="Farol Baixo (Direito)" />
+                            <option value="Farol Baixo (Par)" />
+                            <option value="Farol Alto" />
+                            <option value="Farol de Milha / Neblina" />
+                            <option value="DRL / Luz Diurna" />
+                            <option value="Lanterna Traseira (Esquerda)" />
+                            <option value="Lanterna Traseira (Direita)" />
+                            <option value="Luz de Freio / Break Light" />
+                            <option value="Seta Dianteira" />
+                            <option value="Seta Traseira" />
+                            <option value="Luz de Ré" />
+                            <option value="Luz de Placa" />
+                            <option value="Luz Interna / Cortesia" />
+                          </datalist>
+                        </div>
+
+                        <div className="sm:col-span-3">
+                          <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                            Data da Troca
+                          </label>
+                          <input
+                            type="date"
+                            value={lightDate}
+                            onChange={(e) => setLightDate(e.target.value)}
+                            className="w-full bg-zinc-900 border border-zinc-800 focus:border-amber-500 rounded-lg px-2.5 py-1.5 text-xs text-zinc-100 outline-none transition-colors"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-4">
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="block text-[11px] font-medium text-zinc-400">
+                              KM na Troca
+                            </label>
+                            {carProfile.currentKm > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setLightKm(String(Math.round(carProfile.currentKm)))}
+                                className="text-[10px] text-amber-400 hover:text-amber-300 font-medium cursor-pointer"
+                              >
+                                Usar atual ({Math.round(carProfile.currentKm).toLocaleString('pt-BR')})
+                              </button>
+                            )}
+                          </div>
+                          <input
+                            type="number"
+                            value={lightKm}
+                            onChange={(e) => setLightKm(e.target.value)}
+                            placeholder={carProfile.currentKm > 0 ? String(Math.round(carProfile.currentKm)) : 'Ex: 168500'}
+                            className="w-full bg-zinc-900 border border-zinc-800 focus:border-amber-500 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-100 outline-none transition-colors"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                        <div className="sm:col-span-6">
+                          <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                            Modelo / Tipo da Lâmpada
+                          </label>
+                          <input
+                            type="text"
+                            value={lightBulbSpec}
+                            onChange={(e) => setLightBulbSpec(e.target.value)}
+                            placeholder="Ex: H7 55W, LED, T10 W5W, P21W..."
+                            className="w-full bg-zinc-900 border border-zinc-800 focus:border-amber-500 rounded-lg px-3 py-1.5 text-xs text-zinc-100 outline-none transition-colors"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-3">
+                          <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                            Valor (R$)
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={lightCost}
+                            onChange={(e) => setLightCost(e.target.value)}
+                            placeholder="0,00"
+                            className="w-full bg-zinc-900 border border-zinc-800 focus:border-amber-500 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-100 outline-none transition-colors"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const trimmedPos = lightPosition.trim();
+                              const parsedKm = lightKm.trim()
+                                ? Math.max(0, Math.round(Number(lightKm)))
+                                : 0;
+                              const parsedCost = lightCost.trim()
+                                ? Number(lightCost.replace(',', '.'))
+                                : undefined;
+                              const newEntry = {
+                                id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                                date: lightDate || '',
+                                km: Number.isFinite(parsedKm) ? parsedKm : 0,
+                                position: trimmedPos,
+                                bulbSpec: lightBulbSpec.trim() || undefined,
+                                cost: parsedCost !== undefined && Number.isFinite(parsedCost) && parsedCost > 0 ? parsedCost : undefined,
+                              };
+                              setCarProfile(prev => ({
+                                ...prev,
+                                lightReplacementHistory: [newEntry, ...(prev.lightReplacementHistory || [])]
+                              }));
+                              setLightPosition('');
+                              setLightBulbSpec('');
+                              setLightCost('');
+                              setLightKm('');
+                              setSweepNotification(`Troca de luz registrada${trimmedPos ? `: ${trimmedPos}` : ''}`);
+                              setTimeout(() => setSweepNotification(null), 3500);
+                            }}
+                            className="w-full px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Registrar</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {carProfile.lightReplacementHistory && carProfile.lightReplacementHistory.length > 0 && (
+                        <div className="pt-2 border-t border-zinc-800/80 space-y-1.5 max-h-40 overflow-y-auto">
+                          {carProfile.lightReplacementHistory.map((item) => (
+                            <div
+                              key={item.id}
+                              className="flex items-center justify-between gap-2 bg-zinc-900/80 border border-zinc-800/80 rounded-lg px-3 py-2 text-[11px]"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-semibold text-zinc-100">{item.position || 'Troca de luz'}</span>
+                                  {item.bulbSpec && (
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20">
+                                      {item.bulbSpec}
+                                    </span>
+                                  )}
+                                </div>
+                                {(item.date || item.km > 0 || (item.cost !== undefined && item.cost > 0)) && (
+                                  <div className="text-[10px] text-zinc-400 flex items-center gap-2 flex-wrap mt-0.5">
+                                    {item.date && <span>{item.date.split('-').reverse().join('/')}</span>}
+                                    {item.km > 0 && <span>{item.date ? '• ' : ''}{Math.round(item.km).toLocaleString('pt-BR')} km</span>}
+                                    {item.cost !== undefined && item.cost > 0 && (
+                                      <span className="text-emerald-400 font-medium">
+                                        {(item.date || item.km > 0) ? '• ' : ''}R$ {item.cost.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCarProfile(prev => ({
+                                    ...prev,
+                                    lightReplacementHistory: (prev.lightReplacementHistory || []).filter(h => h.id !== item.id)
+                                  }));
+                                }}
+                                className="p-1.5 text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 rounded-lg transition-colors cursor-pointer shrink-0"
+                                title="Remover registro"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

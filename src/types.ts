@@ -103,7 +103,17 @@ export interface CarProfile {
   tireRotationAlertKm?: number;
   tires?: TireSlotsMap;
   tireRotationHistory?: Array<{ date: string; km: number; pattern: string }>;
+  lightReplacementHistory?: LightReplacementEntry[];
   notes?: string;
+}
+
+export interface LightReplacementEntry {
+  id: string;
+  date: string; // YYYY-MM-DD
+  km: number;
+  position: string;
+  bulbSpec?: string;
+  cost?: number;
 }
 
 export interface IpvaSourceLink {
