@@ -108,9 +108,16 @@ export function computeTireStats(slot: TireSlot, position: TirePositionKey, curr
   }
 
   const remainingKm = lifespanKm - usedKm;
-  const remainingPct = isConfigured
-    ? Math.max(0, Math.min(100, Math.round((remainingKm / lifespanKm) * 100)))
+  const rawPct = isConfigured ? (remainingKm / lifespanKm) * 100 : 0;
+  const remainingPctExact = isConfigured
+    ? Math.max(0, Math.min(100, Math.round(rawPct * 10) / 10))
     : 0;
+  const remainingPct = Math.round(remainingPctExact);
+  const remainingPctLabel = isConfigured
+    ? remainingPctExact === 0 || remainingPctExact === 100
+      ? `${remainingPctExact}%`
+      : `${remainingPctExact.toFixed(1).replace('.', ',')}%`
+    : '0%';
   const targetKm = isSpare
     ? lifespanKm
     : slot.installKm > 0
@@ -127,6 +134,8 @@ export function computeTireStats(slot: TireSlot, position: TirePositionKey, curr
     usedKm,
     remainingKm,
     remainingPct,
+    remainingPctExact,
+    remainingPctLabel,
     targetKm,
     isOverdue,
     isWarning
@@ -315,8 +324,15 @@ export function TireManagementSection<T extends TireCapableCarProfile>({
           {TIRE_POSITION_META[pos].short}
         </span>
         <span className={`text-base sm:text-lg font-black font-mono leading-tight ${pctColor}`}>
-          {stats.isConfigured ? `${stats.remainingPct}%` : '--%'}
+          {stats.isConfigured ? stats.remainingPctLabel : '--%'}
         </span>
+        {stats.isConfigured && (
+          <span className="text-[9px] font-mono text-zinc-300/80 leading-tight">
+            {stats.remainingKm > 0
+              ? `${stats.remainingKm.toLocaleString('pt-BR')} km rest.`
+              : `Troca +${Math.abs(stats.remainingKm).toLocaleString('pt-BR')} km`}
+          </span>
+        )}
         <span className="text-[10px] text-zinc-400 font-medium truncate max-w-full">
           {brandDisplay}
         </span>
@@ -460,7 +476,7 @@ export function TireManagementSection<T extends TireCapableCarProfile>({
                   <span className="w-1 h-1 rounded-full bg-orange-400" />
                 </span>
                 <span>
-                  Estepe: {spareBrandDisplay} ({spareStats.isConfigured ? `${spareStats.remainingPct}% vida útil` : '0% vida útil'})
+                  Estepe: {spareBrandDisplay} ({spareStats.isConfigured ? `${spareStats.remainingPctLabel} vida útil` : 'Não configurado'})
                 </span>
               </button>
             </div>
@@ -666,7 +682,7 @@ export function TireManagementSection<T extends TireCapableCarProfile>({
                         ? 'Informe o KM da instalação para monitorar'
                         : activeStats.remainingKm <= 0
                         ? `Troca vencida (+${Math.abs(activeStats.remainingKm).toLocaleString('pt-BR')} km)`
-                        : `Faltam ${activeStats.remainingKm.toLocaleString('pt-BR')} km (${activeStats.remainingPct}%)`}
+                        : `Faltam ${activeStats.remainingKm.toLocaleString('pt-BR')} km (${activeStats.remainingPctLabel})`}
                     </span>
                   </div>
                   <div className="w-full h-2 bg-zinc-900 rounded-full overflow-hidden">
@@ -680,7 +696,7 @@ export function TireManagementSection<T extends TireCapableCarProfile>({
                           ? 'bg-amber-400'
                           : 'bg-emerald-400'
                       }`}
-                      style={{ width: `${activeStats.isConfigured ? activeStats.remainingPct : 0}%` }}
+                      style={{ width: `${activeStats.isConfigured ? activeStats.remainingPctExact : 0}%` }}
                     />
                   </div>
                 </div>

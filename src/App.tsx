@@ -1248,6 +1248,23 @@ export default function App() {
       exibirNoGeral: true,
     };
 
+    const prevKmExtracted = existing ? (existing.kmRodado || 0) : 0;
+    const kmDiffExtracted = (newLog.kmRodado || 0) - prevKmExtracted;
+    if (kmDiffExtracted !== 0) {
+      setCarProfile(prev => {
+        const updated = {
+          ...prev,
+          currentKm: Math.max(0, Math.round((prev.currentKm || 0) + kmDiffExtracted))
+        };
+        try {
+          localStorage.setItem('driver_car_profile_v2', JSON.stringify(updated));
+        } catch (e) {
+          console.error(e);
+        }
+        return updated;
+      });
+    }
+
     setLogs(prev => {
       const filtered = prev.filter(l => l.date !== targetDate);
       return [...filtered, newLog].sort((a, b) => a.date.localeCompare(b.date));
@@ -1358,13 +1375,43 @@ export default function App() {
             (merged as any)[key] = importedCarProfile[key];
           }
         });
-        localStorage.setItem('driver_car_profile_v1', JSON.stringify(merged));
+        localStorage.setItem('driver_car_profile_v2', JSON.stringify(merged));
         return merged;
       });
     }
 
     // Update Logs
     if (importedLogs.length > 0) {
+      // Sync vehicle odometer when importing daily KM unless explicit odometer was supplied
+      if (!(importedCarProfile && importedCarProfile.currentKm !== undefined && importedCarProfile.currentKm !== null && importedCarProfile.currentKm !== '')) {
+        const kmByDate = new Map<string, number>();
+        logs.forEach(l => {
+          if (l.date) kmByDate.set(l.date, l.kmRodado || 0);
+        });
+        let totalKmDiff = 0;
+        importedLogs.forEach(newLog => {
+          if (!newLog.date) return;
+          const prevKm = kmByDate.get(newLog.date) ?? 0;
+          const finalKm = (newLog.kmRodado || 0) > 0 ? newLog.kmRodado : prevKm;
+          totalKmDiff += finalKm - prevKm;
+          kmByDate.set(newLog.date, finalKm);
+        });
+        if (totalKmDiff !== 0) {
+          setCarProfile(prev => {
+            const updated = {
+              ...prev,
+              currentKm: Math.max(0, Math.round((prev.currentKm || 0) + totalKmDiff))
+            };
+            try {
+              localStorage.setItem('driver_car_profile_v2', JSON.stringify(updated));
+            } catch (e) {
+              console.error(e);
+            }
+            return updated;
+          });
+        }
+      }
+
       setLogs(prev => {
         const logsMap = new Map<string, DailyLog>();
         prev.forEach(l => {
